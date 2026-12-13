@@ -54,9 +54,10 @@ func TestEmbeddedWorkerSourcesAndKey(t *testing.T) {
 		"Mathlib.Linter.syntaxBasedLinter",
 		"Mathlib.Linter.numericProjections",
 		"Mathlib.Linter.LongDeclaration.checkLongDeclarations",
+		"verifyAuditedHeaderStatefulOnly",
 	} {
 		if !strings.Contains(string(auditSrc), want) {
-			t.Fatalf("Worker/LinterAudit.lean must include pure Mathlib command linter %s", want)
+			t.Fatalf("Worker/LinterAudit.lean must include %s", want)
 		}
 	}
 
