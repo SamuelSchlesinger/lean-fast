@@ -7,19 +7,77 @@ namespace LeanFastWorker
 open Lean Elab Command
 
 structure LinterBaseline where
-  coreCmdLinters    : NameSet
-  initCmdLinters    : NameSet
-  initStatefulCount : Nat
-  initModLinters    : NameSet
+  coreCmdLinters            : NameSet
+  initCmdLinters            : NameSet
+  initStatefulCount         : Nat
+  auditedHeaderStatefulOnly : Bool := false
+  initModLinters            : NameSet
+
+def canonicalLinterName (n : Name) : Name :=
+  (Lean.privateToUserName? n).getD n
+
+private def headerStatefulModuleName : Name := `Mathlib.Tactic.Linter.Header
+private def headerLinterCanonName : Name := `Mathlib.Linter.Style.Header.headerLinter
+
+private partial def exprCallsHeaderRegisterStatefulLinter (e : Expr) : Bool :=
+  match e with
+  | .mdata _ body => exprCallsHeaderRegisterStatefulLinter body
+  | .letE _ _ _ body _ => exprCallsHeaderRegisterStatefulLinter body
+  | .app .. =>
+    let fn := e.getAppFn
+    let args := e.getAppArgs
+    if fn.isConstOf ``Lean.Elab.Command.registerStatefulLinter then
+      args.size == 5 &&
+      args[0]!.isConstOf ``Bool &&
+      args[1]!.isConstOf ``Unit &&
+      args[2]!.isConstOf ``Bool.true &&
+      args[4]!.getUsedConstants.any (fun c => canonicalLinterName c == headerLinterCanonName)
+    else if fn.isConstOf ``Bind.bind && args.size >= 5 then
+      exprCallsHeaderRegisterStatefulLinter args[4]!
+    else if (fn.isConstOf ``SeqLeft.seqLeft || fn.isConstOf ``SeqRight.seqRight) && args.size >= 5 then
+      exprCallsHeaderRegisterStatefulLinter args[4]!
+    else if fn.isConstOf ``Functor.map && args.size >= 6 then
+      exprCallsHeaderRegisterStatefulLinter args[5]!
+    else
+      false
+  | _ => false
+
+-- Pigeonhole verification for Mathlib's `Header.lean` stateful linter:
+-- Lean core's `StatefulLinterEntry` carries no name field, so stateful linters remain
+-- fail-closed except when:
+-- 1. Zero stateful linters were registered before `processHeaderCore`,
+-- 2. Exactly one stateful linter exists after `processHeaderCore`, and
+-- 3. `Mathlib.Tactic.Linter.Header` is imported with an active comptime anonymous
+--    `regularInitAttr` initializer that unconditionally calls `registerStatefulLinter`
+--    with `(σ := Bool, τ := Unit, init := true)` and delegates to `headerLinter`.
+-- Because that initializer unconditionally pushed >= 1 entry and the total count is 1,
+-- no other stateful linter can be registered. `Main.lean` keeps `wasFirstPostHeader`
+-- uncached so `headerLinter` always runs on the first non-`set_option` command, after
+-- which `Header.lean`'s `atStart` state is permanently `false` (no-op).
+def verifyAuditedHeaderStatefulOnly
+    (baseEnv : Environment) (preHeaderCount postHeaderCount : Nat) : Bool :=
+  if preHeaderCount != 0 || postHeaderCount != 1 then
+    false
+  else
+    match baseEnv.getModuleIdx? headerStatefulModuleName with
+    | none => false
+    | some modIdx =>
+      let envPriv := baseEnv.setExporting false
+      let modEntries := Lean.regularInitAttr.ext.getModuleEntries baseEnv modIdx
+      let irEntries := Lean.regularInitAttr.ext.getModuleIREntries baseEnv modIdx
+      let allEntries := modEntries ++ irEntries.filter (!modEntries.contains ·)
+      allEntries.any fun (decl, initDecl) =>
+        initDecl.isAnonymous &&
+        Lean.getIRPhases baseEnv decl != .runtime &&
+        match envPriv.find? decl with
+        | some (.defnInfo di) => exprCallsHeaderRegisterStatefulLinter di.value
+        | _ => false
 
 private def isStubSafeModuleLinter (n : Name) : Bool :=
   let u := (Lean.privateToUserName? n).getD n
   u == `Mathlib.Linter.Style.missingEnd.missingEndLinter ||
   u == `Mathlib.Linter.privateModule ||
   u == `ImportGraph.Shake.minImportsModuleLinter
-
-def canonicalLinterName (n : Name) : Name :=
-  (Lean.privateToUserName? n).getD n
 
 private def auditedPureCommandLinters : NameSet :=
   [
@@ -90,8 +148,10 @@ def auditRuntimeLinters
       if !unknownSeen.contains canon then
         unknownSeen := unknownSeen.insert canon
         unknownCmdNames := unknownCmdNames.push canon.toString
-  let hasStateful := !statefulLinters.isEmpty
-  if hasStateful then
+  let hasUnknownStateful :=
+    !statefulLinters.isEmpty &&
+    !(warm.auditedHeaderStatefulOnly && statefulLinters.size == 1 && warm.initStatefulCount == 1)
+  if hasUnknownStateful then
     bypass := true
     exclusive := true
     if statefulLinters.size > warm.initStatefulCount then
@@ -111,7 +171,7 @@ def auditRuntimeLinters
   if !unknownCmdNames.isEmpty then
     let joined := ", ".intercalate (unknownCmdNames.qsort (· < ·)).toList
     notices := notices.push s!"unrecognized Lean command linter(s) disabled theorem proof-cache skipping: {joined}"
-  if hasStateful then
+  if hasUnknownStateful then
     notices := notices.push "stateful Lean command linter(s) disabled theorem proof-cache skipping"
   if !unsafeModNames.isEmpty then
     let joined := ", ".intercalate (unsafeModNames.qsort (· < ·)).toList
