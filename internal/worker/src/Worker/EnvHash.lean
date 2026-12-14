@@ -333,7 +333,8 @@ def collectRawLocalAsyncDecls (finalEnv : Environment) (baseGen : Nat) : Array A
   (collectAddedLocalDecls finalEnv baseGen).map (·.2) |>.qsort (fun a c => Name.lt a.name c.name)
 
 structure AxiomCollectorState where
-  memo : NameMap (Array Name) := {}
+  memo       : NameMap (Array Name) := {}
+  localSorry : NameMap Bool := {}
 
 private structure AxiomTarjanState where
   nextIdx : Nat := 0
@@ -361,15 +362,20 @@ private def declAxiomStep (envPriv : Environment) (c : Name) : Array Name × Arr
 private partial def collectDeclAxiomsTarjan
     (envPriv : Environment) (localAxiomOverlay : NameMap (Array Name))
     (stRef : IO.Ref AxiomCollectorState) (tRef : IO.Ref AxiomTarjanState)
-    (c : Name) : BaseIO (Option Nat × NameSet) := do
+    (c : Name) : BaseIO (Option Nat × NameSet × Bool) := do
   if let some ov := localAxiomOverlay.find? c then
-    return (none, NameSet.ofArray ov)
-  if let some cached := (← stRef.get).memo.find? c then
-    return (none, NameSet.ofArray cached)
+    return (none, NameSet.ofArray ov, false)
+  let st ← stRef.get
+  if let some cached := st.memo.find? c then
+    return (none, NameSet.ofArray cached, (st.localSorry.find? c).getD false)
   if (envPriv.getModuleIdxFor? c).isSome then
     let axs := dedupSortNames (collectImportedAxioms envPriv c)
-    stRef.modify fun s => { memo := s.memo.insert c axs }
-    return (none, NameSet.ofArray axs)
+    let isDirectSorry := c == ``sorryAx
+    stRef.modify fun s => {
+      memo := s.memo.insert c axs
+      localSorry := s.localSorry.insert c isDirectSorry
+    }
+    return (none, NameSet.ofArray axs, isDirectSorry)
   let enter ← tRef.modifyGet fun ts =>
     if ts.onStack.contains c then
       (Sum.inl (ts.index.find? c), ts)
@@ -382,20 +388,23 @@ private partial def collectDeclAxiomsTarjan
         stack := ts.stack.push c
       })
   let idx ← match enter with
-    | .inl backIdx? => return (backIdx?, {})
+    | .inl backIdx? => return (backIdx?, {}, false)
     | .inr idx => pure idx
   let (direct, exprs) := declAxiomStep envPriv c
   let mut acc : NameSet := NameSet.ofArray direct
+  let mut hasLocalSorry := c == ``sorryAx
   let mut low := idx
   let mut seen : NameSet := {}
   for ex in exprs do
     for d in ex.getUsedConstants do
       if !seen.contains d then
         seen := seen.insert d
-        let (subLow?, subAxs) ← collectDeclAxiomsTarjan envPriv localAxiomOverlay stRef tRef d
+        let (subLow?, subAxs, subLocalSorry) ← collectDeclAxiomsTarjan envPriv localAxiomOverlay stRef tRef d
         if let some subLow := subLow? then
           low := min low subLow
         acc := acc ++ subAxs
+        if subLocalSorry then
+          hasLocalSorry := true
   if low == idx then
     let finalArr := dedupSortNames acc.toArray
     let popped ← tRef.modifyGet fun ts => Id.run do
@@ -410,23 +419,32 @@ private partial def collectDeclAxiomsTarjan
         if u == c then
           break
       return (popped, { ts with onStack := onS, stack := stk })
-    stRef.modify fun s =>
-      { memo := popped.foldl (fun m u => m.insert u finalArr) s.memo }
-    return (none, acc)
-  return (some low, acc)
+    stRef.modify fun s => {
+      memo := popped.foldl (fun m u => m.insert u finalArr) s.memo
+      localSorry := popped.foldl (fun m u => m.insert u hasLocalSorry) s.localSorry
+    }
+    return (none, acc, hasLocalSorry)
+  return (some low, acc, hasLocalSorry)
+
+def collectDeclAxiomsAndLocalSorryMemo
+    (envPriv : Environment) (localAxiomOverlay : NameMap (Array Name))
+    (stRef : IO.Ref AxiomCollectorState) (c : Name) : BaseIO (Array Name × Bool) := do
+  if let some ov := localAxiomOverlay.find? c then
+    return (ov, false)
+  let st ← stRef.get
+  if let some cached := st.memo.find? c then
+    return (cached, (st.localSorry.find? c).getD false)
+  let tRef ← IO.mkRef ({} : AxiomTarjanState)
+  let (_, acc, hasLocalSorry) ← collectDeclAxiomsTarjan envPriv localAxiomOverlay stRef tRef c
+  let st' ← stRef.get
+  match st'.memo.find? c with
+  | some cached => return (cached, (st'.localSorry.find? c).getD hasLocalSorry)
+  | none => return (dedupSortNames acc.toArray, hasLocalSorry)
 
 def collectDeclAxiomsMemo
     (envPriv : Environment) (localAxiomOverlay : NameMap (Array Name))
     (stRef : IO.Ref AxiomCollectorState) (c : Name) : BaseIO (Array Name) := do
-  if let some ov := localAxiomOverlay.find? c then
-    return ov
-  if let some cached := (← stRef.get).memo.find? c then
-    return cached
-  let tRef ← IO.mkRef ({} : AxiomTarjanState)
-  let (_, acc) ← collectDeclAxiomsTarjan envPriv localAxiomOverlay stRef tRef c
-  match (← stRef.get).memo.find? c with
-  | some cached => return cached
-  | none => return dedupSortNames acc.toArray
+  return (← collectDeclAxiomsAndLocalSorryMemo envPriv localAxiomOverlay stRef c).1
 
 private def computeExportHashCore
     (tag : String) (includePrivate : Bool)
