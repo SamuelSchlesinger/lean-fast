@@ -937,6 +937,91 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("cached_theorem_replay_allows_lazy_eq_congr_and_splitter_realization", func(t *testing.T) {
+		defsSrc := strings.Join([]string{
+			"structure Box where",
+			"  val : Nat",
+			"def stepFn : Nat → Nat",
+			"  | 0 => 0",
+			"  | n + 1 => stepFn n + 1",
+			"def optDouble (xs : List (Option Nat)) : List Nat :=",
+			"  xs.filterMap (fun o => match o with | none => none | some x => some (stepFn x))",
+			"",
+		}, "\n")
+		useDefsSrc := strings.Join([]string{
+			"import Sample.Defs",
+			"def useAnchor : Nat := 1",
+			"theorem first_eq_user (n : Nat) (b : Box) :",
+			"    stepFn (n + 1) = stepFn n + 1 ∧ Box.mk b.val = Box.mk b.val ∧",
+			"      optDouble [none, some 0] = [0] := by",
+			"  refine ⟨?_, ?_, ?_⟩",
+			"  · simp [stepFn]",
+			"  · simp [Box.mk.injEq]",
+			"  · simp [optDouble, stepFn]",
+			"theorem second_eq_user (n : Nat) (x : Option Nat) :",
+			"    stepFn (n + 1) = stepFn n + 1 ∧",
+			"      (match x with | none => 0 | some k => stepFn k) ≥ 0 := by",
+			"  refine ⟨by simp [stepFn], ?_⟩",
+			"  split <;> omega",
+			"",
+		}, "\n")
+		downstreamSrc := strings.Join([]string{
+			"import Sample.UseDefs",
+			"theorem downstream_eq_user (n : Nat) : stepFn (n + 1) = stepFn n + 1 := by",
+			"  simp [stepFn]",
+			"",
+		}, "\n")
+		proj := makeRealLeanProject(t, "lazy-eq-replay", map[string]string{
+			"Sample/Defs.lean":       defsSrc,
+			"Sample/UseDefs.lean":    useDefsSrc,
+			"Sample/Downstream.lean": downstreamSrc,
+		})
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		// Run 1: cold check populates theorem proof cache for first_eq_user (which lazily realizes
+		// stepFn.eq_1/eq_2, Box.mk.congr_simp, and List.filterMap.match_1.eq_*/splitter).
+		r1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseDefs.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r1.Passed || r1.Failure != nil {
+			t.Fatalf("cold UseDefs check failed: %+v", r1)
+		}
+
+		// Run 2: edit second_eq_user so first_eq_user replays stubbed from theorem proof cache while
+		// second_eq_user elaborates uncached and lazily realizes stepFn.eq_*/congr_simp/splitter.
+		time.Sleep(15 * time.Millisecond)
+		useDefsEdited := strings.ReplaceAll(useDefsSrc,
+			"  split <;> omega",
+			"  have _ : optDouble [none, some 0] = [0] := by simp [optDouble, stepFn]\n  cases x with\n  | none => omega\n  | some k => simp [stepFn]")
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "UseDefs.lean"), []byte(useDefsEdited), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseDefs.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r2.Passed || r2.Failure != nil {
+			t.Fatalf("warm incremental UseDefs check failed with false reserved-name collision: %+v", r2)
+		}
+		mU2 := findModuleResult(t, r2, "Sample.UseDefs")
+		if mU2.TheoremsReused < 1 {
+			t.Fatalf("expected first_eq_user to be reused from theorem cache, got %+v", mU2)
+		}
+
+		// Run 3: check Downstream importing stubbed UseDefs while lazily realizing stepFn.eq_2.
+		r3 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Downstream.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r3.Passed || r3.Failure != nil {
+			t.Fatalf("downstream check importing stubbed UseDefs failed: %+v", r3)
+		}
+	})
+
 	if live := countLiveWorkerProcesses(t, workerBin); live != 0 {
 		t.Fatalf("leaked %d lean-fast-worker processes at end of integration suite", live)
 	}

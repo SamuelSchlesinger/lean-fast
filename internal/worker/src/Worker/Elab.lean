@@ -347,7 +347,7 @@ def tryReplayCachedTheorem
     let some auxDecls := rec.auxDecls? | continue
     if rec.addedDecls.any (fun d => isForeignPrivateDecl mainMod d.name) then continue
     if rec.addedDecls.any (fun d => (envPriv.findAsync? d.name (skipRealize := true)).isSome) then continue
-    if auxDecls.any (fun a => isForeignPrivateDecl mainMod a.name || reservedAuxNames.contains a.name || (envPriv.findAsync? a.name (skipRealize := true)).isSome) then continue
+    if auxDecls.any (fun a => !Lean.isReservedName envPriv a.name && (isForeignPrivateDecl mainMod a.name || reservedAuxNames.contains a.name || (envPriv.findAsync? a.name (skipRealize := true)).isSome)) then continue
     let mut depsMatch := true
     for (depName, expectedHex) in rec.depSigs do
       match ← computeMerkleConstSig envPriv envPub localModIdxs memoRef depName with
@@ -582,7 +582,9 @@ def buildTheoremCacheRecord?
   let mut auxDecls : Array AuxDeclSig := #[]
   let mut auxSeen : NameSet := {}
   for ci in addedFull do
-    if !topNames.contains ci.name && !auxSeen.contains ci.name then
+    if !topNames.contains ci.name && !auxSeen.contains ci.name &&
+       !Lean.isReservedName postPriv ci.name &&
+       (findTopOwner? topNames ci.name).isSome then
       auxSeen := auxSeen.insert ci.name
       let isThm := match ci with | .thmInfo _ => true | _ => false
       let isExp := !postEnv.header.isModule || (postPub.findAsync? ci.name (skipRealize := true)).isSome

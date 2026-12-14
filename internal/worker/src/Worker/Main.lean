@@ -504,9 +504,10 @@ private def runCheckBody
           let addedTop := collectNewMainDecls m.preEnv m.postEnv
           if !cmdErr then
             let addedFull := diffCheckedLocalConsts m.preEnv m.postEnv
+            let postPriv := m.postEnv.setExporting false
             let mut auxConflict := false
             for ci in addedFull do
-              if reservedAuxNames.contains ci.name then
+              if !Lean.isReservedName postPriv ci.name && reservedAuxNames.contains ci.name then
                 auxConflict := true
                 hasErrors := true
                 allMsgs := allMsgs.push {
@@ -537,8 +538,9 @@ private def runCheckBody
             let addedTop := collectNewMainDecls preEnv postEnv
             if !cmdErr then
               let addedFull := diffCheckedLocalConsts preEnv postEnv
+              let postPriv := postEnv.setExporting false
               for ci in addedFull do
-                if reservedAuxNames.contains ci.name then
+                if !Lean.isReservedName postPriv ci.name && reservedAuxNames.contains ci.name then
                   hasErrors := true
                   allMsgs := allMsgs.push {
                     fileName := ictx.fileName
@@ -776,6 +778,8 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
       if conflictErr?.isSome then break
       if (baseEnvPriv.getModuleIdx? modNm).isNone then continue
       for aux in auxArr do
+        if Lean.isReservedName baseEnvPriv aux.name then
+          continue
         if isModule && !impAll && !aux.isExported then
           continue
         if let some existing := baseEnvPriv.findAsync? aux.name (skipRealize := true) then

@@ -217,7 +217,7 @@ type FastModuleMeta struct {
 	OleanParts           []string                     `json:"olean_parts"`
 	IRParts              []string                     `json:"ir_parts,omitempty"`
 	HasStubbedTheorems   bool                         `json:"has_stubbed_theorems,omitempty"`
-	StubbedAuxTracked    bool                         `json:"stubbed_aux_tracked,omitempty"`
+	StubbedAuxTracked    bool                         `json:"stubbed_own_aux_tracked,omitempty"`
 	StubbedAuxDecls      []json.RawMessage            `json:"stubbed_aux_decls,omitempty"`
 	SorryCount           int                          `json:"sorry_count"`
 	SorryDecls           []string                     `json:"sorry_decls,omitempty"`
@@ -285,7 +285,7 @@ type ResolvedModuleArtifact struct {
 	Unstubbed               bool               `json:"unstubbed,omitempty"`
 	BackendCompiled         bool               `json:"backend_compiled,omitempty"`
 	HasStubbedTheorems      bool               `json:"has_stubbed_theorems,omitempty"`
-	StubbedAuxTracked       bool               `json:"stubbed_aux_tracked,omitempty"`
+	StubbedAuxTracked       bool               `json:"stubbed_own_aux_tracked,omitempty"`
 	StubbedAuxDecls         []json.RawMessage  `json:"stubbed_aux_decls,omitempty"`
 	DonorTraceLoaded        bool               `json:"donor_trace_loaded,omitempty"`
 	DonorRemoteCacheLoaded  bool               `json:"donor_remote_cache_loaded,omitempty"`

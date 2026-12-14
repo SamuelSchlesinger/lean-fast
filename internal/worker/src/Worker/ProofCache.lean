@@ -152,7 +152,7 @@ private def recordToJson (r : ProofCacheRecord) : Json :=
     ("diags", Json.arr <| r.diags.map cachedDiagToJson)
   ]
   match r.auxDecls? with
-  | some aux => Json.mkObj (base ++ [("aux", Json.arr <| aux.map auxDeclToJson)])
+  | some aux => Json.mkObj (base ++ [("own_aux", Json.arr <| aux.map auxDeclToJson)])
   | none => Json.mkObj base
 
 private def recordFromJson? (j : Json) : Except String ProofCacheRecord := do
@@ -163,7 +163,7 @@ private def recordFromJson? (j : Json) : Except String ProofCacheRecord := do
     let ls ← lsArr.toList.mapM nameFromJsonLossless?
     let t ← (← dj.getObjVal? "t").getStr?
     return { name := n, levelParams := ls, typeHex := t : AddedDeclSig }
-  let auxDecls? ← match j.getObjVal? "aux" with
+  let auxDecls? ← match j.getObjVal? "own_aux" with
     | .ok aj => some <$> ((← aj.getArr?).mapM auxDeclFromJson?)
     | .error _ => pure none
   let depsJson ← (← j.getObjVal? "deps").getArr?
