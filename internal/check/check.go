@@ -436,6 +436,7 @@ type checkProgress struct {
 	modules      []abstract.ModuleResult
 	moduleIdx    map[string]int
 	resolvedAll  map[string]workspace.ResolvedModuleArtifact
+	exportDeps   map[string][]string
 	firstFailure *abstract.Failure
 	allOK        bool
 	wroteCache   bool
@@ -533,7 +534,7 @@ func (r *checkRun) execute(ctx context.Context) abstract.CheckResult {
 	}
 
 	if r.vin.exportOleanDir != "" && prog.allOK && prog.firstFailure == nil {
-		if expFail := exportResolvedArtifacts(ctx, r.vin.exportOleanDir, prog.resolvedAll, r.req.CheckAll); expFail != nil {
+		if expFail := exportResolvedArtifactsOrdered(ctx, r.vin.exportOleanDir, prog.resolvedAll, prog.exportDeps, r.req.CheckAll); expFail != nil {
 			prog.fail(expFail)
 		}
 	}
@@ -716,6 +717,16 @@ func (r *checkRun) executeWave(ctx context.Context, wave int, plan *workspace.Ch
 		rip.stageBaseline(plan, okMods, waveResolved)
 	}
 	if r.vin.exportOleanDir != "" {
+		if prog.exportDeps == nil {
+			prog.exportDeps = make(map[string][]string, len(waveResolved))
+		}
+		for _, lvl := range plan.Levels {
+			for _, pm := range lvl {
+				if _, ok := waveResolved[pm.Module]; ok {
+					prog.exportDeps[pm.Module] = append([]string(nil), pm.LocalDeps...)
+				}
+			}
+		}
 		for mod, art := range waveResolved {
 			prog.resolvedAll[mod] = art
 		}
