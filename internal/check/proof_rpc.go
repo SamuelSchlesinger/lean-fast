@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	proofCacheSchemaVersion = "LFPCv6"
+	proofCacheSchemaVersion = "LFPCv7"
 	maxProofPayloadBytes    = 64 << 20
 )
 
@@ -127,6 +127,7 @@ type proofPayloadEnvelope struct {
 
 type proofRecordSummary struct {
 	Added        []json.RawMessage `json:"added"`
+	OwnAux       []json.RawMessage `json:"own_aux"`
 	Deps         []json.RawMessage `json:"deps"`
 	FieldLookups []json.RawMessage `json:"field_lookups"`
 	DeclAxioms   []json.RawMessage `json:"decl_axioms"`
@@ -151,7 +152,7 @@ func isValidProofKey(s string) bool {
 	return true
 }
 
-// validateLFPCv5Payload verifies that raw is a well-formed LFPCv6 proof record
+// validateLFPCv5Payload verifies that raw is a well-formed LFPCv7 proof record
 // bundle matching internal/worker/src/Worker/ProofCache.lean and rejects any
 // record containing an error-severity cached diagnostic.
 func validateLFPCv5Payload(raw []byte) bool {
@@ -167,7 +168,7 @@ func validateLFPCv5Payload(raw []byte) bool {
 		return false
 	}
 	for _, rec := range env.Records {
-		if rec.Added == nil || rec.Deps == nil || rec.FieldLookups == nil || rec.DeclAxioms == nil || rec.SorryDecls == nil || rec.Diags == nil {
+		if rec.Added == nil || rec.OwnAux == nil || rec.Deps == nil || rec.FieldLookups == nil || rec.DeclAxioms == nil || rec.SorryDecls == nil || rec.Diags == nil {
 			return false
 		}
 		for _, d := range rec.Diags {

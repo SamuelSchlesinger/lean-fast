@@ -987,6 +987,265 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("diamond_import_duplicate_aux_proof_caught_when_stubbed", func(t *testing.T) {
+		modASrc := strings.Join([]string{
+			"def anchorA : Nat := 1",
+			"theorem stmtAux (h : Fin 2 := ⟨0, by omega⟩) : h.val < 2 := by",
+			"  have h2 : 1 + 1 = 2 := by omega",
+			"  exact h.isLt",
+			"theorem dup (n : Nat) : n + 2 ≤ n + 3 := by",
+			"  have h : n + 1 ≤ n + 2 := by omega",
+			"  omega",
+			"theorem tailA : True := trivial",
+			"",
+		}, "\n")
+		modBSrc := strings.Join([]string{
+			"def anchorB : Nat := 1",
+			"theorem dup (n : Nat) : n + 2 ≤ n + 3 := by",
+			"  have h : n + 10 ≤ n + 20 := by omega",
+			"  omega",
+			"theorem tailB : True := trivial",
+			"",
+		}, "\n")
+		modCSrc := strings.Join([]string{
+			"import Sample.ModA",
+			"import Sample.ModB",
+			"theorem c_ok : True := trivial",
+			"",
+		}, "\n")
+		proj := makeRealLeanProject(t, "diamond-aux", map[string]string{
+			"Sample/ModA.lean": modASrc,
+			"Sample/ModB.lean": modBSrc,
+			"Sample/ModC.lean": modCSrc,
+		})
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		r1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModA.lean", "Sample/ModB.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r1.Passed || r1.Failure != nil {
+			t.Fatalf("expected ModA/ModB cold checks to pass, got %+v", r1)
+		}
+
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModA.lean"), []byte(strings.ReplaceAll(modASrc, "tailA : True", "tailA2 : True")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModB.lean"), []byte(strings.ReplaceAll(modBSrc, "tailB : True", "tailB2 : True")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModC.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if r2.Passed || r2.Failure != nil {
+			t.Fatalf("expected diamond duplicate aux proof conflict to fail ModC cleanly, got %+v", r2)
+		}
+		mA2 := findModuleResult(t, r2, "Sample.ModA")
+		mB2 := findModuleResult(t, r2, "Sample.ModB")
+		if mA2.TheoremsReused < 2 || mB2.TheoremsReused == 0 {
+			t.Fatalf("expected ModA to reuse cached `stmtAux` & `dup` (>=2) and ModB to reuse `dup`, got ModA=%+v ModB=%+v", mA2, mB2)
+		}
+		mC2 := findModuleResult(t, r2, "Sample.ModC")
+		sawDupErr := false
+		for _, d := range mC2.Diagnostics {
+			if d.Severity == abstract.SeverityError &&
+				strings.Contains(d.Message, "environment already contains") &&
+				strings.Contains(d.Message, "dup._proof_") {
+				sawDupErr = true
+			}
+		}
+		if !sawDupErr {
+			t.Fatalf("expected ModC diagnostic about duplicate dup._proof_*, got %+v", mC2.Diagnostics)
+		}
+
+		time.Sleep(15 * time.Millisecond)
+		modBUnstubbed := strings.ReplaceAll(modBSrc, "n + 10 ≤ n + 20", "n + 11 ≤ n + 21")
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModB.lean"), []byte(modBUnstubbed), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2b := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModC.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if r2b.Passed || r2b.Failure != nil {
+			t.Fatalf("expected stubbed-vs-unstubbed diamond conflict to fail ModC cleanly, got %+v", r2b)
+		}
+		mC2b := findModuleResult(t, r2b, "Sample.ModC")
+		sawMixedDupErr := false
+		for _, d := range mC2b.Diagnostics {
+			if d.Severity == abstract.SeverityError &&
+				strings.Contains(d.Message, "environment already contains") &&
+				strings.Contains(d.Message, "dup._proof_") {
+				sawMixedDupErr = true
+			}
+		}
+		if !sawMixedDupErr {
+			t.Fatalf("expected ModC mixed stubbed/unstubbed diagnostic about dup._proof_*, got %+v", mC2b.Diagnostics)
+		}
+
+		time.Sleep(15 * time.Millisecond)
+		modBFixed := strings.ReplaceAll(modBSrc, "theorem dup", "private theorem dup")
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModB.lean"), []byte(modBFixed), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r3 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModC.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r3.Passed || r3.Failure != nil {
+			t.Fatalf("expected ModC to pass after privatizing ModB.dup, got %+v", r3)
+		}
+
+		// Verify export hashes include asynchronously generated proof-hoisted aux
+		// declarations (whose constAddedGen can be 0), so a proof-body edit that
+		// changes an aux theorem's type invalidates a cached importing module.
+		westSrc := strings.Join([]string{
+			"def valueWest : Nat := 42",
+			"theorem limit (n : Nat) : n + 3 ≤ n + 9 := by",
+			"  have h : n + 5 ≤ n + 12 := by omega",
+			"  omega",
+			"",
+		}, "\n")
+		eastSrc := strings.Join([]string{
+			"def valueEast : Nat := 42",
+			"theorem limit (n : Nat) : n + 3 ≤ n + 9 := by",
+			"  have h : n + 5 ≤ n + 12 := by omega",
+			"  omega",
+			"",
+		}, "\n")
+		clientSrc := strings.Join([]string{
+			"import Sample.West",
+			"import Sample.East",
+			"theorem combined (n : Nat) : n + 3 ≤ n + 9 := limit n",
+			"",
+		}, "\n")
+		proj2 := makeRealLeanProject(t, "diamond-aux-invalidation", map[string]string{
+			"Sample/West.lean":   westSrc,
+			"Sample/East.lean":   eastSrc,
+			"Sample/Client.lean": clientSrc,
+		})
+		cacheDir2 := filepath.Join(t.TempDir(), "cache2")
+		cfg2 := abstract.Config{ProjectDir: abstract.DirPath(proj2), CacheDir: abstract.DirPath(cacheDir2)}
+		c1 := Check(ctx, cfg2, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Client.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !c1.Passed || c1.Failure != nil {
+			t.Fatalf("expected identical West/East diamond Client to pass initially, got %+v", c1)
+		}
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(filepath.Join(proj2, "Sample", "West.lean"), []byte(strings.ReplaceAll(westSrc, "n + 5", "n + 8")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		c2 := Check(ctx, cfg2, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Client.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if c2.Passed || c2.Failure != nil {
+			t.Fatalf("expected cached Client to invalidate and fail after West aux proof type changed, got %+v", c2)
+		}
+		mClient2 := findModuleResult(t, c2, "Sample.Client")
+		if mClient2.ModuleCacheHit {
+			t.Fatalf("expected Client CAS miss after West aux proof type changed, got %+v", mClient2)
+		}
+		sawLimitDup := false
+		for _, d := range mClient2.Diagnostics {
+			if d.Severity == abstract.SeverityError &&
+				strings.Contains(d.Message, "environment already contains") &&
+				strings.Contains(d.Message, "limit._proof_") {
+				sawLimitDup = true
+			}
+		}
+		if !sawLimitDup {
+			t.Fatalf("expected Client diagnostic about duplicate limit._proof_*, got %+v", mClient2.Diagnostics)
+		}
+	})
+
+	t.Run("cached_theorem_replay_allows_lazy_eq_congr_and_splitter_realization", func(t *testing.T) {
+		defsSrc := strings.Join([]string{
+			"structure Box where",
+			"  val : Nat",
+			"def stepFn : Nat → Nat",
+			"  | 0 => 0",
+			"  | n + 1 => stepFn n + 1",
+			"def optDouble (xs : List (Option Nat)) : List Nat :=",
+			"  xs.filterMap (fun o => match o with | none => none | some x => some (stepFn x))",
+			"",
+		}, "\n")
+		useDefsSrc := strings.Join([]string{
+			"import Sample.Defs",
+			"def useAnchor : Nat := 1",
+			"theorem first_eq_user (n : Nat) (b : Box) :",
+			"    stepFn (n + 1) = stepFn n + 1 ∧ Box.mk b.val = Box.mk b.val ∧",
+			"      optDouble [none, some 0] = [0] := by",
+			"  refine ⟨?_, ?_, ?_⟩",
+			"  · simp [stepFn]",
+			"  · simp [Box.mk.injEq]",
+			"  · simp [optDouble, stepFn]",
+			"theorem second_eq_user (n : Nat) (x : Option Nat) :",
+			"    stepFn (n + 1) = stepFn n + 1 ∧",
+			"      (match x with | none => 0 | some k => stepFn k) ≥ 0 := by",
+			"  refine ⟨by simp [stepFn], ?_⟩",
+			"  split <;> omega",
+			"",
+		}, "\n")
+		downstreamSrc := strings.Join([]string{
+			"import Sample.UseDefs",
+			"theorem downstream_eq_user (n : Nat) : stepFn (n + 1) = stepFn n + 1 := by",
+			"  simp [stepFn]",
+			"",
+		}, "\n")
+		proj := makeRealLeanProject(t, "lazy-eq-replay", map[string]string{
+			"Sample/Defs.lean":       defsSrc,
+			"Sample/UseDefs.lean":    useDefsSrc,
+			"Sample/Downstream.lean": downstreamSrc,
+		})
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		r1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseDefs.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r1.Passed || r1.Failure != nil {
+			t.Fatalf("cold UseDefs check failed: %+v", r1)
+		}
+
+		time.Sleep(15 * time.Millisecond)
+		useDefsEdited := strings.ReplaceAll(useDefsSrc,
+			"  split <;> omega",
+			"  have _ : optDouble [none, some 0] = [0] := by simp [optDouble, stepFn]\n  cases x with\n  | none => omega\n  | some k => simp [stepFn]")
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "UseDefs.lean"), []byte(useDefsEdited), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseDefs.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r2.Passed || r2.Failure != nil {
+			t.Fatalf("warm incremental UseDefs check failed with false reserved-name collision: %+v", r2)
+		}
+		mU2 := findModuleResult(t, r2, "Sample.UseDefs")
+		if mU2.TheoremsReused < 1 {
+			t.Fatalf("expected first_eq_user to be reused from theorem cache, got %+v", mU2)
+		}
+
+		r3 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Downstream.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r3.Passed || r3.Failure != nil {
+			t.Fatalf("downstream check importing stubbed UseDefs failed: %+v", r3)
+		}
+	})
+
 	if live := countLiveWorkerProcesses(t, workerBin); live != 0 {
 		t.Fatalf("leaked %d lean-fast-worker processes at end of integration suite", live)
 	}

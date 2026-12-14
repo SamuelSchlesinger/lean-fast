@@ -379,7 +379,7 @@ func makeFakeProject(t testing.TB, files map[string]string) (projDir, cacheDir s
 }
 
 func validLFPCv5Payload(name string) string {
-	return fmt.Sprintf(`{"schema":"LFPCv6","records":[{"added":[{"n":["s",null,%q],"l":[],"t":"abcd"}],"deps":[],"field_lookups":[],"decl_axioms":[],"sorry_decls":[],"diags":[]}]}`, name)
+	return fmt.Sprintf(`{"schema":"LFPCv7","records":[{"added":[{"n":["s",null,%q],"l":[],"t":"abcd"}],"own_aux":[],"deps":[],"field_lookups":[],"decl_axioms":[],"sorry_decls":[],"diags":[]}]}`, name)
 }
 
 func countLines(t *testing.T, p string) int {
@@ -1294,17 +1294,20 @@ func TestProofCacheRPCAndValidation(t *testing.T) {
 	if validateLFPCv5Payload([]byte(`not json`)) {
 		t.Fatal("accepted non-JSON proof payload")
 	}
-	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv5","records":[]}`)) {
-		t.Fatal("accepted stale LFPCv5 proof schema version")
+	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv6","records":[]}`)) {
+		t.Fatal("accepted stale LFPCv6 proof schema version")
 	}
-	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv6","records":[{"added":[],"deps":[],"decl_axioms":[],"sorry_decls":[],"diags":[]}]}`)) {
-		t.Fatal("accepted LFPCv6 record missing field_lookups")
+	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv7","records":[{"added":[],"deps":[],"field_lookups":[],"decl_axioms":[],"sorry_decls":[],"diags":[]}]}`)) {
+		t.Fatal("accepted LFPCv7 record missing own_aux")
 	}
-	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv6","records":[{"added":[],"deps":[],"field_lookups":[],"decl_axioms":[],"sorry_decls":[],"diags":[{"s":"error"}]}]}`)) {
+	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv7","records":[{"added":[],"own_aux":[],"deps":[],"decl_axioms":[],"sorry_decls":[],"diags":[]}]}`)) {
+		t.Fatal("accepted LFPCv7 record missing field_lookups")
+	}
+	if validateLFPCv5Payload([]byte(`{"schema":"LFPCv7","records":[{"added":[],"own_aux":[],"deps":[],"field_lookups":[],"decl_axioms":[],"sorry_decls":[],"diags":[{"s":"error"}]}]}`)) {
 		t.Fatal("accepted proof record containing error diag")
 	}
 	if !validateLFPCv5Payload([]byte(validLFPCv5Payload("foo"))) {
-		t.Fatal("rejected valid LFPCv6 payload")
+		t.Fatal("rejected valid LFPCv7 payload")
 	}
 	if isValidProofKey("") || isValidProofKey("zzzz") || !isValidProofKey("deadbeef") {
 		t.Fatal("isValidProofKey mismatch")

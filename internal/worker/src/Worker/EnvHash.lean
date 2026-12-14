@@ -329,8 +329,19 @@ def diffCheckedLocalConsts (preEnv postEnv : Environment) : Array ConstantInfo :
   return postEnv.constants.map₂.foldl (init := #[]) fun acc n ci =>
     if preMap.contains n then acc else acc.push ci
 
-def collectRawLocalAsyncDecls (finalEnv : Environment) (baseGen : Nat) : Array AsyncConstantInfo :=
-  (collectAddedLocalDecls finalEnv baseGen).map (·.2) |>.qsort (fun a c => Name.lt a.name c.name)
+def collectRawLocalAsyncDecls (finalEnv : Environment) (baseGen : Nat) : Array AsyncConstantInfo := Id.run do
+  let envPriv := finalEnv.setExporting false
+  let mut byName : NameMap AsyncConstantInfo := {}
+  for (_, a) in collectAddedLocalDecls finalEnv baseGen do
+    byName := byName.insert a.name a
+  for (n, _) in envPriv.constants.map₂ do
+    if !byName.contains n && !Lean.isReservedName envPriv n && (envPriv.getModuleIdxFor? n).isNone then
+      if let some a := envPriv.findAsync? n (skipRealize := true) then
+        byName := byName.insert n a
+  let mut out : Array AsyncConstantInfo := Array.mkEmpty byName.size
+  for (_, a) in byName do
+    out := out.push a
+  return out.qsort (fun a c => Name.lt a.name c.name)
 
 structure AxiomCollectorState where
   memo       : NameMap (Array Name) := {}
@@ -453,8 +464,7 @@ private def computeExportHashCore
     (upstreamHashes : Array (String × String)) : BaseIO String := do
   let envPriv := finalEnv.setExporting false
   let envPub := finalEnv.setExporting true
-  let localDecls := (filterPrincipalDecls (collectRawLocalAsyncDecls finalEnv baseGen)).qsort
-    (fun a c => Name.lt a.name c.name)
+  let localDecls := collectRawLocalAsyncDecls finalEnv baseGen
   let sortedImps := finalEnv.header.imports.qsort fun a c =>
     if a.module != c.module then Name.lt a.module c.module
     else if a.importAll != c.importAll then !a.importAll && c.importAll
