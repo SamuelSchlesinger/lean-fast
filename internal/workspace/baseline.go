@@ -53,8 +53,42 @@ func hasGitMarker(dir string) bool {
 
 func baselineGit(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", dir}, args...)...)
+	var cleanEnv []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		switch k {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE":
+			continue
+		}
+		cleanEnv = append(cleanEnv, kv)
+	}
+	cmd.Env = append(cleanEnv, "GIT_TERMINAL_PROMPT=0")
 	cmd.WaitDelay = time.Second
 	return cmd
+}
+
+func gitExactDirHeadCommit(ctx context.Context, dir string) string {
+	if strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	cleanDir := filepath.Clean(dir)
+	if _, err := os.Lstat(filepath.Join(cleanDir, ".git")); err != nil {
+		return ""
+	}
+	realDir := cleanDir
+	if r, err := filepath.EvalSymlinks(cleanDir); err == nil {
+		realDir = r
+	}
+	cmd := baselineGit(ctx, realDir, "rev-parse", "--verify", "--quiet", "HEAD")
+	if parent := filepath.Dir(realDir); parent != realDir {
+		cmd.Env = append(cmd.Env, "GIT_CEILING_DIRECTORIES="+parent)
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(string(out)))
 }
 
 func gitHeadCommit(ctx context.Context, dir string) string {
