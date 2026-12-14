@@ -819,6 +819,124 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("diamond_import_duplicate_aux_proof_caught_when_stubbed", func(t *testing.T) {
+		modASrc := strings.Join([]string{
+			"def anchorA : Nat := 1",
+			"theorem dup (n : Nat) : n + 2 ≤ n + 3 := by",
+			"  have h : n + 1 ≤ n + 2 := by omega",
+			"  omega",
+			"theorem tailA : True := trivial",
+			"",
+		}, "\n")
+		modBSrc := strings.Join([]string{
+			"def anchorB : Nat := 1",
+			"theorem dup (n : Nat) : n + 2 ≤ n + 3 := by",
+			"  have h : n + 10 ≤ n + 20 := by omega",
+			"  omega",
+			"theorem tailB : True := trivial",
+			"",
+		}, "\n")
+		modCSrc := strings.Join([]string{
+			"import Sample.ModA",
+			"import Sample.ModB",
+			"theorem c_ok : True := trivial",
+			"",
+		}, "\n")
+		proj := makeRealLeanProject(t, "diamond-aux", map[string]string{
+			"Sample/ModA.lean": modASrc,
+			"Sample/ModB.lean": modBSrc,
+			"Sample/ModC.lean": modCSrc,
+		})
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		// Run 1: check ModA and ModB cold to populate theorem proof cache.
+		r1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModA.lean", "Sample/ModB.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r1.Passed || r1.Failure != nil {
+			t.Fatalf("expected ModA/ModB cold checks to pass, got %+v", r1)
+		}
+
+		// Run 2: edit tailA/tailB so ModA & ModB replay `dup` from theorem cache (stubbed),
+		// then check ModC — MUST catch the diamond duplicate `dup._proof_1_*` collision.
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModA.lean"), []byte(strings.ReplaceAll(modASrc, "tailA : True", "tailA2 : True")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModB.lean"), []byte(strings.ReplaceAll(modBSrc, "tailB : True", "tailB2 : True")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModC.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if r2.Passed || r2.Failure != nil {
+			t.Fatalf("expected diamond duplicate aux proof conflict to fail ModC cleanly, got %+v", r2)
+		}
+		mA2 := findModuleResult(t, r2, "Sample.ModA")
+		mB2 := findModuleResult(t, r2, "Sample.ModB")
+		if mA2.TheoremsReused == 0 || mB2.TheoremsReused == 0 {
+			t.Fatalf("expected ModA & ModB to still reuse cached `dup` theorem, got ModA=%+v ModB=%+v", mA2, mB2)
+		}
+		mC2 := findModuleResult(t, r2, "Sample.ModC")
+		sawDupErr := false
+		for _, d := range mC2.Diagnostics {
+			if d.Severity == abstract.SeverityError &&
+				strings.Contains(d.Message, "environment already contains") &&
+				strings.Contains(d.Message, "dup._proof_") {
+				sawDupErr = true
+			}
+		}
+		if !sawDupErr {
+			t.Fatalf("expected ModC diagnostic about duplicate dup._proof_*, got %+v", mC2.Diagnostics)
+		}
+
+		// Run 2b: stubbed-vs-unstubbed diamond — edit ModB's dup proof so ModB elaborates
+		// unstubbed (cache miss) while ModA remains stubbed; ModC MUST still catch the collision.
+		time.Sleep(15 * time.Millisecond)
+		modBUnstubbed := strings.ReplaceAll(modBSrc, "n + 10 ≤ n + 20", "n + 11 ≤ n + 21")
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModB.lean"), []byte(modBUnstubbed), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2b := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModC.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if r2b.Passed || r2b.Failure != nil {
+			t.Fatalf("expected stubbed-vs-unstubbed diamond conflict to fail ModC cleanly, got %+v", r2b)
+		}
+		mC2b := findModuleResult(t, r2b, "Sample.ModC")
+		sawMixedDupErr := false
+		for _, d := range mC2b.Diagnostics {
+			if d.Severity == abstract.SeverityError &&
+				strings.Contains(d.Message, "environment already contains") &&
+				strings.Contains(d.Message, "dup._proof_") {
+				sawMixedDupErr = true
+			}
+		}
+		if !sawMixedDupErr {
+			t.Fatalf("expected ModC mixed stubbed/unstubbed diagnostic about dup._proof_*, got %+v", mC2b.Diagnostics)
+		}
+
+		// Run 3: make ModB's `dup` private -> ModC MUST now pass cleanly while ModA still reuses `dup`.
+		time.Sleep(15 * time.Millisecond)
+		modBFixed := strings.ReplaceAll(modBSrc, "theorem dup", "private theorem dup")
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "ModB.lean"), []byte(modBFixed), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r3 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/ModC.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r3.Passed || r3.Failure != nil {
+			t.Fatalf("expected ModC to pass after privatizing ModB.dup, got %+v", r3)
+		}
+	})
+
 	if live := countLiveWorkerProcesses(t, workerBin); live != 0 {
 		t.Fatalf("leaked %d lean-fast-worker processes at end of integration suite", live)
 	}
