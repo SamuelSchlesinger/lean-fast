@@ -397,7 +397,8 @@ structure WarmState where
   externalEnvDigest : String
   resolvedSemOpts   : Options
   semOptErrors      : Array String
-  stubSuppress      : Array (Name × DataValue)
-  coreCmdLinters    : NameSet
+  stubSuppress              : Array (Name × DataValue)
+  coreCmdLinters            : NameSet
+  auditedHeaderStatefulOnly : Bool := false
 
 end LeanFastWorker

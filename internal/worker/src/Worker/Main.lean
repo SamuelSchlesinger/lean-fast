@@ -178,6 +178,7 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
     -- `checkDeprecatedImports` against the real `HeaderSyntax` and resolved `exploreOpts`.
     let coreCmdLinters : NameSet :=
       (← Command.lintersRef.get).foldl (fun s l => s.insert (canonicalLinterName l.name)) {}
+    let preHeaderStatefulCount := (← Command.statefulLintersRef.get).size
     let initOpts :=
       Compiler.compiler.postponeCompile.set (preOpts.setBool `linter.deprecated.module false) false
     let ictx := Parser.mkInputContext "" "<lean-fast-header>"
@@ -190,6 +191,9 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
     if hdrMsgs.hasErrors then
       let errStrs ← visible.filter (·.severity == .error) |>.toList.mapM (·.data.toString)
       return (none, mkInitAckJson false diagJsons ("; ".intercalate errStrs))
+    let postHeaderStatefulCount := (← Command.statefulLintersRef.get).size
+    let auditedHeaderStatefulOnly ←
+      verifyAuditedHeaderStatefulOnly baseEnv artsMap preHeaderStatefulCount postHeaderStatefulCount
     let optDecls ← getOptionDecls
     let (resolvedSemOpts, semOptErrors) := resolveSemanticOpts optDecls false Options.empty rawSemOpts
     let stubSuppress := buildStubSuppressEntries optDecls
@@ -204,6 +208,7 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
       semOptErrors
       stubSuppress
       coreCmdLinters
+      auditedHeaderStatefulOnly
     }
     return (some warm, mkInitAckJson true diagJsons)
   catch e =>

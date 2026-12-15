@@ -161,7 +161,7 @@ def runCheck
   let skipStubReplay := stubSkipTokens.any (hasSubstr ictx.inputString)
   let mut bypassProofCache :=
     isMinImportsActive env0 semOpts ||
-    (← shouldBypassProofCache warm.coreCmdLinters cstate.env exploreOpts)
+    (← shouldBypassProofCache warm.coreCmdLinters warm.auditedHeaderStatefulOnly cstate.env exploreOpts)
 
   let mut fileAutoDigest := sha256 (HashBuf.putBool (HashBuf.putStr HashBuf.empty "LFAUTOv1") warm.isModule)
   let mut theoremsTotal : Nat := 0
@@ -190,7 +190,7 @@ def runCheck
       curOptsDigest := computeScopeOptsDigest sc.opts
       if !bypassProofCache then
         if isMinImportsActive cstate.env sc.opts ||
-           (← shouldBypassProofCache warm.coreCmdLinters cstate.env sc.opts) then
+           (← shouldBypassProofCache warm.coreCmdLinters warm.auditedHeaderStatefulOnly cstate.env sc.opts) then
           bypassProofCache := true
       optsDirty := false
     let pmctx : ParserModuleContext := {
