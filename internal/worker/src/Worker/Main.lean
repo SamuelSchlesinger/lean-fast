@@ -735,8 +735,8 @@ private def runInit (j : Json) : IO (Option WarmState × Json) := do
     let initCmdLinters : NameSet :=
       (← Command.lintersRef.get).foldl (fun s l => s.insert (canonicalLinterName l.name)) {}
     let initStatefulCount := (← Command.statefulLintersRef.get).size
-    let auditedHeaderStatefulOnly :=
-      verifyAuditedHeaderStatefulOnly baseEnv preHeaderStatefulCount initStatefulCount
+    let auditedHeaderStatefulOnly ←
+      verifyAuditedHeaderStatefulOnly baseEnv artsMap preHeaderStatefulCount initStatefulCount
     let initModLinters : NameSet :=
       (← Command.moduleLintersRef.get).foldl (fun s m => s.insert m.name) {}
     let optDecls ← getOptionDecls

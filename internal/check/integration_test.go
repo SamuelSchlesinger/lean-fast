@@ -649,6 +649,26 @@ func TestRealLeanEndToEnd(t *testing.T) {
 			t.Fatalf("UseHeader run 2 expected TheoremsReused >= 2 with audited Header stateful linter, got %+v", m2)
 		}
 
+		// Under the module system, ordinary imports hide the private initializer.
+		// Preserve the warning on the first command and reuse later proofs.
+		const moduleHeader = "module\nimport Mathlib.Tactic.Linter.Header\n"
+		for i, suffix := range []string{"", "theorem t4 : 3 + 3 = 6 := rfl\n"} {
+			if err := os.WriteFile(useHeaderPath, []byte(moduleHeader+baseBody+suffix), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			r := Check(ctx, cfg, abstract.CheckRequest{
+				Targets:         []abstract.FilePath{"Sample/UseHeader.lean"},
+				SkipReverseDeps: true,
+			}, withWorkerBinary(workerBin))
+			if !r.Passed || r.Failure != nil {
+				t.Fatalf("module import run %d failed: %+v", i, r)
+			}
+			m := findModuleResult(t, r, "Sample.UseHeader")
+			if !hasHeaderWarn(m) || (i == 1 && m.TheoremsReused < 2) {
+				t.Fatalf("module import run %d expected header warning and reuse on edit: %+v", i, m)
+			}
+		}
+
 		// 2. Audited Header + a second unknown stateful linter (count == 2), or unknown alone:
 		//    MUST fail closed (0 reused).
 		for _, tcCase := range []struct {
@@ -700,7 +720,7 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		spoofManifest := `{"name":"sample","lakeDir":".lake","packagesDir":".lake/packages","packages":[{"name":"mathlib","rev":"test-spoof-1","type":"git","url":"https://example.invalid/mathlib"}]}`
 		spoofProj := makeRealLeanProject(t, "spoof-header", map[string]string{
 			"lake-manifest.json":   spoofManifest,
-			"Sample/UseSpoof.lean": "import Mathlib.Tactic.Linter.Header\n" + baseBody,
+			"Sample/UseSpoof.lean": moduleHeader + baseBody,
 		})
 		compileExternalMod(spoofProj, "mathlib", "Mathlib/Tactic/Linter/Header.lean", spoofHeader)
 		spoofCache := filepath.Join(t.TempDir(), "spoof-cache")
@@ -713,7 +733,7 @@ func TestRealLeanEndToEnd(t *testing.T) {
 			t.Fatalf("spoof run 1 failed: %+v", s1)
 		}
 		time.Sleep(15 * time.Millisecond)
-		if err := os.WriteFile(filepath.Join(spoofProj, "Sample", "UseSpoof.lean"), []byte("import Mathlib.Tactic.Linter.Header\n"+baseBody+"theorem t4 : 3 + 3 = 6 := rfl\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(spoofProj, "Sample", "UseSpoof.lean"), []byte(moduleHeader+baseBody+"theorem t4 : 3 + 3 = 6 := rfl\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		s2 := Check(ctx, spoofCfg, abstract.CheckRequest{
