@@ -42,6 +42,24 @@ private partial def exprCallsHeaderRegisterStatefulLinter (e : Expr) : Bool :=
       false
   | _ => false
 
+-- A normal import in a module hides private declarations, including anonymous
+-- initializers. Inspect the same artifact chain without importing private names
+-- into the environment that elaborates the user's code or executing initializers.
+private def checkPrivateHeaderInit (arts : NameMap ImportArtifacts) (decl : Name) : IO Bool := do
+  try
+    let paths ← match arts.find? headerStatefulModuleName with
+      | some art => pure (art.oleanParts (inServer := true))
+      | none => do
+        let path ← Lean.findOLean headerStatefulModuleName
+        pure #[path, OLeanLevel.server.adjustFileName path, OLeanLevel.private.adjustFileName path]
+    unless paths.size == 3 do return false
+    let parts ← Lean.readModuleDataParts paths
+    let some (data, _) := parts.back? | return false
+    let some (.defnInfo di) := data.constants.find? (·.name == decl) | return false
+    return exprCallsHeaderRegisterStatefulLinter di.value
+  catch _ =>
+    return false
+
 -- Pigeonhole verification for Mathlib's `Header.lean` stateful linter:
 -- Lean core's `StatefulLinterEntry` carries no name field, so stateful linters remain
 -- fail-closed except when:
@@ -55,23 +73,22 @@ private partial def exprCallsHeaderRegisterStatefulLinter (e : Expr) : Bool :=
 -- uncached so `headerLinter` always runs on the first non-`set_option` command, after
 -- which `Header.lean`'s `atStart` state is permanently `false` (no-op).
 def verifyAuditedHeaderStatefulOnly
-    (baseEnv : Environment) (preHeaderCount postHeaderCount : Nat) : Bool :=
-  if preHeaderCount != 0 || postHeaderCount != 1 then
-    false
-  else
-    match baseEnv.getModuleIdx? headerStatefulModuleName with
-    | none => false
-    | some modIdx =>
-      let envPriv := baseEnv.setExporting false
-      let modEntries := Lean.regularInitAttr.ext.getModuleEntries baseEnv modIdx
-      let irEntries := Lean.regularInitAttr.ext.getModuleIREntries baseEnv modIdx
-      let allEntries := modEntries ++ irEntries.filter (!modEntries.contains ·)
-      allEntries.any fun (decl, initDecl) =>
-        initDecl.isAnonymous &&
-        Lean.getIRPhases baseEnv decl != .runtime &&
-        match envPriv.find? decl with
-        | some (.defnInfo di) => exprCallsHeaderRegisterStatefulLinter di.value
-        | _ => false
+    (baseEnv : Environment) (arts : NameMap ImportArtifacts)
+    (preHeaderCount postHeaderCount : Nat) : IO Bool := do
+  if preHeaderCount != 0 || postHeaderCount != 1 then return false
+  let some idx := baseEnv.getModuleIdx? headerStatefulModuleName | return false
+  let envPriv := baseEnv.setExporting false
+  let entries := Lean.regularInitAttr.ext.getModuleEntries baseEnv idx
+  let ir := Lean.regularInitAttr.ext.getModuleIREntries baseEnv idx
+  for (decl, initDecl) in entries ++ ir.filter (!entries.contains ·) do
+    unless initDecl.isAnonymous && Lean.getIRPhases baseEnv decl != .runtime do continue
+    match envPriv.find? decl with
+    | some (.defnInfo di) =>
+      if exprCallsHeaderRegisterStatefulLinter di.value then return true
+    | none =>
+      if ← checkPrivateHeaderInit arts decl then return true
+    | _ => continue
+  return false
 
 private def isStubSafeModuleLinter (n : Name) : Bool :=
   let u := (Lean.privateToUserName? n).getD n
