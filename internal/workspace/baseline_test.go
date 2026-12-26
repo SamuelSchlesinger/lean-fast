@@ -861,7 +861,7 @@ func TestBaselineStoreCacheNoopAndInvalidation(t *testing.T) {
 	runGit(t, repoDir, "init")
 	runGit(t, repoDir, "add", ".")
 	runGit(t, repoDir, "commit", "-m", "init")
-	head := gitHeadCommit(repoDir)
+	head := gitHeadCommit(t.Context(), repoDir)
 	layout.ProjectRoot = repoDir
 	donorHashesPath := filepath.Join(donorDir, "last_hashes.json")
 	if err := fsutil.WriteJSONAtomic(donorHashesPath, map[string]ModuleBaseline{
@@ -1189,4 +1189,54 @@ func TestBaselineStoreUpdateLockContentionAndTimeout(t *testing.T) {
 			t.Fatalf("timed-out Update must leave existing baseline intact, got %+v", loaded)
 		}
 	})
+}
+
+func TestBaselineCleanCommitMatchesPlannedSources(t *testing.T) {
+	repo := t.TempDir()
+	root := filepath.Join(repo, "project")
+	a, b := filepath.Join(root, "A.lean"), filepath.Join(root, "B.lean")
+	mustWriteFile(t, a, "def a := 1\n")
+	mustWriteFile(t, b, "import A\n")
+	runGit(t, repo, "init")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "first")
+	layout := &ProjectLayout{ProjectRoot: root, OverlayRoot: OverlayDir(t.TempDir())}
+	plan := &CheckPlan{Levels: [][]PlannedModule{
+		{{Module: "A", AbsFile: a, Source: []byte("def a := 1\n")}},
+		{{Module: "B", AbsFile: b, Source: []byte("import A\n"), LocalDeps: []string{"A"}}},
+	}}
+	store := NewBaselineStore()
+	check := func(want string) {
+		t.Helper()
+		store.Update(layout, plan, map[string]bool{"A": true, "B": true}, map[string]ResolvedModuleArtifact{
+			"A": {OleanExportHash: "a"}, "B": {OleanExportHash: "b"},
+		})
+		got := store.Load(layout)
+		for _, m := range []string{"A", "B"} {
+			if got[m].OleanExportHash == "" || got[m].CleanGitHead != want {
+				t.Errorf("%s clean commit = %q, want %q (local hash %q)", m, got[m].CleanGitHead, want, got[m].OleanExportHash)
+			}
+		}
+	}
+	check(runGit(t, repo, "rev-parse", "HEAD"))
+	mustWriteFile(t, a, "def a := 2\n")
+	runGit(t, repo, "commit", "-am", "second")
+	check("")
+	plan.Levels[0][0].Source = []byte("def a := 2\n")
+	check(runGit(t, repo, "rev-parse", "HEAD"))
+	mustWriteFile(t, a, "def a := 3\n")
+	plan.Levels[0][0].Source = []byte("def a := 3\n")
+	runGit(t, repo, "restore", "project/A.lean")
+	check("")
+}
+
+func TestBaselineGitCancellation(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init")
+	runGit(t, root, "commit", "--allow-empty", "-m", "seed")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if head := gitHeadCommit(ctx, root); head != "" {
+		t.Fatalf("canceled Git lookup returned %q", head)
+	}
 }
