@@ -25,6 +25,7 @@ import (
 	"github.com/orbitingflea/lean-fast/abstract"
 	"github.com/orbitingflea/lean-fast/internal/fsutil"
 	"github.com/orbitingflea/lean-fast/internal/memgate"
+	"github.com/orbitingflea/lean-fast/internal/procutil"
 	"github.com/orbitingflea/lean-fast/internal/store"
 	"github.com/orbitingflea/lean-fast/internal/tickets"
 	"github.com/orbitingflea/lean-fast/internal/toolchain"
@@ -2399,14 +2400,16 @@ func TestDynamicLakefileEvalOverLimitFailsEvenWhenChildExitsZero(t *testing.T) {
 			}
 			_ = os.WriteFile(filepath.Join(tcRoot, "lib", "lean", "Init.olean"), []byte("stub"), 0o644)
 
+			evalLog := filepath.Join(root, "eval.log")
 			var script string
 			if sleepChild {
 				script = "#!/bin/sh\nexec sleep 30\n"
 			} else {
-				script = `#!/bin/sh
+				script = fmt.Sprintf(`#!/bin/sh
+printf '%%d\n' "$$" >> %s
 echo 'LF_LAKEVAL_JSON={"pkg_name":"dyn","src_dir":".","packages_dir":".lake/packages","build_type":"release","precompile_modules":false,"requires_module_system":false,"allow_non_modules":true,"pkg_weak_args":[],"pkg_more_args":[],"pkg_lean_options":[],"requires":[],"extern_libs":[],"default_targets":[],"libs":[{"name":"Dyn","src_dir":".","roots":["Dyn"],"globs":["Dyn.+"],"build_type":"release","precompile_modules":false,"requires_module_system":false,"allow_non_modules":true,"weak_args":[],"more_args":[],"lean_options":[]}],"exes":[]}'
 exit 0
-`
+`, shellSingleQuote(evalLog))
 			}
 			if err := os.WriteFile(filepath.Join(tcRoot, "bin", "lean"), []byte(script), 0o755); err != nil {
 				t.Fatal(err)
@@ -2465,7 +2468,12 @@ exit 0
 			// A subsequent Check on the exact same lakefile.lean must not reuse a
 			// poisoned cached eval from the over-RAM exit-0 run.
 			if !sleepChild {
-				var secondSampled atomic.Bool
+				firstEvalPIDs := readPIDLog(t, evalLog)
+				if len(firstEvalPIDs) != 1 {
+					t.Fatalf("expected 1 dynamic lakefile eval on first Check, got %d (%v)", len(firstEvalPIDs), firstEvalPIDs)
+				}
+				var sampleMu sync.Mutex
+				secondSampledPIDs := make(map[int]bool)
 				res2 := Check(
 					context.Background(),
 					abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)},
@@ -2474,12 +2482,22 @@ exit 0
 					withWorkerBinary(bin),
 					withSampleInterval(5*time.Millisecond),
 					withMemSampleFn(func(pid, pgid int) int64 {
-						secondSampled.Store(true)
+						sampleMu.Lock()
+						secondSampledPIDs[pid] = true
+						sampleMu.Unlock()
 						return 1 * mibBytes
 					}),
 				)
-				if !secondSampled.Load() {
-					t.Fatalf("expected second Check to re-evaluate dynamic lakefile rather than hitting a poisoned cache")
+				allEvalPIDs := readPIDLog(t, evalLog)
+				if len(allEvalPIDs) != 2 {
+					t.Fatalf("expected second Check to re-evaluate dynamic lakefile (2 evals total), got %d (%v)", len(allEvalPIDs), allEvalPIDs)
+				}
+				secondEvalPID := allEvalPIDs[1]
+				sampleMu.Lock()
+				evalSampled := secondSampledPIDs[secondEvalPID]
+				sampleMu.Unlock()
+				if !evalSampled {
+					t.Fatalf("expected second Check watchdog to sample lakefile evaluator pid %d, sampled %v", secondEvalPID, secondSampledPIDs)
 				}
 				if !res2.Passed || res2.Failure != nil {
 					t.Fatalf("expected second Check under RAM limit to pass, got passed=%v failure=%+v", res2.Passed, res2.Failure)
@@ -2487,6 +2505,264 @@ exit 0
 			}
 		})
 	}
+}
+
+func readPIDLog(t *testing.T, logPath string) []int {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read eval PID log %s: %v", logPath, err)
+	}
+	var pids []int
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var pid int
+		if _, err := fmt.Sscanf(strings.TrimSpace(line), "%d", &pid); err != nil || pid <= 0 {
+			t.Fatalf("invalid PID line %q in %s", line, logPath)
+		}
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+func readProcStatPPIDAndPGRP(pid int) (ppid, pgrp int, ok bool) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, 0, false
+	}
+	s := string(raw)
+	closeParen := strings.LastIndexByte(s, ')')
+	if closeParen < 0 || closeParen+2 >= len(s) {
+		return 0, 0, false
+	}
+	fields := strings.Fields(s[closeParen+1:])
+	if len(fields) < 3 {
+		return 0, 0, false
+	}
+	if _, err := fmt.Sscanf(fields[1], "%d", &ppid); err != nil {
+		return 0, 0, false
+	}
+	if _, err := fmt.Sscanf(fields[2], "%d", &pgrp); err != nil {
+		return 0, 0, false
+	}
+	return ppid, pgrp, ppid > 0 && pgrp > 0
+}
+
+func readPIDFile(pidFile string) (int, bool) {
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		return 0, false
+	}
+	var pid int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &pid); err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+func killPIDFromFileBestEffort(pidFile string) {
+	pid, ok := readPIDFile(pidFile)
+	if !ok {
+		return
+	}
+	if proc, err := os.FindProcess(pid); err == nil {
+		_ = proc.Kill()
+	}
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func TestDynamicLakefileEvalWatchdogKillsSeparateProcessGroupDescendant(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux /proc process tree watchdog test")
+	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	root := t.TempDir()
+	projDir := filepath.Join(root, "proj")
+	cacheDir := filepath.Join(root, "cache")
+	elanHome := filepath.Join(root, "elan")
+	tcID := "leanprover/lean4:v4.99.0-eval-sepgrp"
+	tcRoot := filepath.Join(elanHome, "toolchains", "leanprover--lean4---v4.99.0-eval-sepgrp")
+	for _, d := range []string{filepath.Join(tcRoot, "bin"), filepath.Join(tcRoot, "lib", "lean")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, b := range []string{"leanc", "lake"} {
+		_ = os.WriteFile(filepath.Join(tcRoot, "bin", b), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(tcRoot, "lib", "lean", "Init.olean"), []byte("stub"), 0o644)
+
+	descPIDFile := filepath.Join(root, "desc.pid")
+	t.Cleanup(func() { killPIDFromFileBestEffort(descPIDFile) })
+	script := fmt.Sprintf("#!/bin/sh\nsetsid sh -c 'printf \"%%d\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30' _ %s &\nexec sleep 30\n", shellSingleQuote(descPIDFile))
+	if err := os.WriteFile(filepath.Join(tcRoot, "bin", "lean"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projDir, "Dyn"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(projDir, "lean-toolchain"), []byte(tcID+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(projDir, "lakefile.lean"), []byte("import Lake\nopen Lake DSL\nmeta if true then\npackage dyn\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(projDir, "Dyn", "A.lean"), []byte("def a := 1\n"), 0o644)
+
+	t.Setenv("ELAN_HOME", elanHome)
+	baseEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + root,
+		"ELAN_HOME=" + elanHome,
+	}
+	bin := makeFakeWorker(t, fakeWorkerSpec{})
+	var spiked atomic.Bool
+	var checkedDesc sync.Once
+	start := time.Now()
+	res := Check(
+		context.Background(),
+		abstract.Config{ProjectDir: abstract.DirPath(projDir), CacheDir: abstract.DirPath(cacheDir)},
+		abstract.CheckRequest{Targets: []abstract.FilePath{"Dyn/A.lean"}, MaxRamPerFileMiB: 64, SkipReverseDeps: true},
+		WithBaseEnv(baseEnv),
+		withWorkerBinary(bin),
+		withSampleInterval(5*time.Millisecond),
+		withMemSampleFn(func(pid, pgid int) int64 {
+			descPID, ok := readPIDFile(descPIDFile)
+			if !ok {
+				return 1 * mibBytes
+			}
+			checkedDesc.Do(func() {
+				ppid, descPGID, statOK := readProcStatPPIDAndPGRP(descPID)
+				if !statOK || ppid != pid || descPGID == pgid {
+					t.Errorf("expected descendant %d to be child of %d in separate pgid (got ppid=%d descPGID=%d evalPGID=%d ok=%v)",
+						descPID, pid, ppid, descPGID, pgid, statOK)
+				}
+				if anon := readProcessTreeAnonBytesWithGroup(pid, pgid, false); anon <= 0 {
+					t.Errorf("expected readProcessTreeAnonBytesWithGroup(%d, %d, false) > 0, got %d", pid, pgid, anon)
+				}
+			})
+			spiked.Store(true)
+			return 512 * mibBytes
+		}),
+	)
+	if !spiked.Load() {
+		t.Fatalf("expected watchdog to observe separate-group descendant and trigger RAM kill")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("lakefile eval watchdog kill took too long: %s", elapsed)
+	}
+	if res.Passed || res.Failure == nil || res.Failure.Kind != abstract.ErrFileRamExceeded {
+		t.Fatalf("expected ErrFileRamExceeded, got passed=%v failure=%+v", res.Passed, res.Failure)
+	}
+	assertProcessDeadFromFile(t, descPIDFile)
+}
+
+func TestKillPGIDKillsSeparateGroupChildAndReparentedGroupMember(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux /proc process tree kill test")
+	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	dir := t.TempDir()
+	sepPIDFile := filepath.Join(dir, "sep.pid")
+	sepGrandPIDFile := filepath.Join(dir, "sep-grand.pid")
+	repPIDFile := filepath.Join(dir, "rep.pid")
+	readyFile := filepath.Join(dir, "ready")
+	t.Cleanup(func() {
+		killPIDFromFileBestEffort(sepGrandPIDFile)
+		killPIDFromFileBestEffort(sepPIDFile)
+		killPIDFromFileBestEffort(repPIDFile)
+	})
+
+	cmd := exec.Command("sh", "-c", `
+		setsid sh -c '
+			sh -c "printf \"%d\n\" \"\$\$\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$2" &
+			printf "%d\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
+			exec sleep 30
+		' _ "$1" "$2" &
+		sh -c 'sh -c "printf \"%d\n\" \"\$\$\" > \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\" && exec sleep 30" _ "$1" &' _ "$3"
+		while [ ! -f "$1" ] || [ ! -f "$2" ] || [ ! -f "$3" ]; do sleep 0.01; done
+		: > "$4"
+		exec sleep 30
+	`, "_", sepPIDFile, sepGrandPIDFile, repPIDFile, readyFile)
+	procutil.ConfigureChildProc(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start leader: %v", err)
+	}
+	pid := cmd.Process.Pid
+	pgid := procutil.ChildPGID(pid)
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		_ = cmd.Process.Kill()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(readyFile); err != nil {
+		t.Fatalf("timed out waiting for descendants to start")
+	}
+	sepPID, ok := readPIDFile(sepPIDFile)
+	if !ok {
+		t.Fatalf("missing sep pid file")
+	}
+	sepGrandPID, ok := readPIDFile(sepGrandPIDFile)
+	if !ok {
+		t.Fatalf("missing sep grandchild pid file")
+	}
+	repPID, ok := readPIDFile(repPIDFile)
+	if !ok {
+		t.Fatalf("missing rep pid file")
+	}
+	sepPPID, sepPGID, ok := readProcStatPPIDAndPGRP(sepPID)
+	if !ok || sepPPID != pid || sepPGID == pgid {
+		t.Fatalf("sep child %d state unexpected: ppid=%d pgrp=%d (leader pid=%d pgid=%d ok=%v)", sepPID, sepPPID, sepPGID, pid, pgid, ok)
+	}
+	sepGrandPPID, sepGrandPGID, ok := readProcStatPPIDAndPGRP(sepGrandPID)
+	if !ok || sepGrandPPID != sepPID || sepGrandPGID != sepPGID {
+		t.Fatalf("sep grandchild %d state unexpected: ppid=%d pgrp=%d (sep pid=%d pgid=%d ok=%v)", sepGrandPID, sepGrandPPID, sepGrandPGID, sepPID, sepPGID, ok)
+	}
+	repPPID, repPGID, ok := readProcStatPPIDAndPGRP(repPID)
+	if !ok || repPPID == pid || repPGID != pgid {
+		t.Fatalf("rep grandchild %d state unexpected: ppid=%d pgrp=%d (leader pid=%d pgid=%d ok=%v)", repPID, repPPID, repPGID, pid, pgid, ok)
+	}
+
+	if err := killPGID(pgid, pid); err != nil {
+		t.Fatalf("killPGID(%d, %d) returned error: %v", pgid, pid, err)
+	}
+	select {
+	case <-done:
+		if waitErr == nil {
+			t.Fatalf("expected leader to exit with kill signal, got nil")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("leader %d did not exit after killPGID", pid)
+	}
+	assertProcessDeadFromFile(t, sepGrandPIDFile)
+	assertProcessDeadFromFile(t, sepPIDFile)
+	assertProcessDeadFromFile(t, repPIDFile)
 }
 
 func TestStalledStdinPipeDoesNotDeadlockOnTimeout(t *testing.T) {
