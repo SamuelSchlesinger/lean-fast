@@ -4,24 +4,40 @@ package tickets
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/orbitingflea/lean-fast/abstract"
 )
 
-func countPref(dir, pref string) int {
-	m, _ := filepath.Glob(filepath.Join(dir, ticketsSubdir, pref+"*"))
-	return len(m)
+func countPref(t *testing.T, dir, pref string) int {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dir, ticketsSubdir))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("read tickets dir: %v", err)
+	}
+	n := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), pref) {
+			n++
+		}
+	}
+	return n
 }
 
 func waitPref(t *testing.T, dir, pref string, want int) {
 	t.Helper()
 	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(time.Millisecond) {
-		if countPref(dir, pref) >= want {
+		if countPref(t, dir, pref) >= want {
 			return
 		}
 	}
@@ -58,14 +74,54 @@ func acquireAny(kind string, ctx context.Context, dir string, s *Session, claim 
 	}
 }
 
+type manualDeadlineCtx struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newManualDeadlineCtx(parent context.Context) *manualDeadlineCtx {
+	return &manualDeadlineCtx{Context: parent, done: make(chan struct{})}
+}
+
+func (c *manualDeadlineCtx) Done() <-chan struct{} { return c.done }
+
+func (c *manualDeadlineCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *manualDeadlineCtx) expire() { c.once.Do(func() { close(c.done) }) }
+
+func holdTicket(t *testing.T, dir, kind string, claim abstract.MiB) func() {
+	t.Helper()
+	tdir := filepath.Join(dir, ticketsSubdir)
+	if err := os.MkdirAll(tdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, _, p, err := createTicket(tdir, kind, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := releaseTicket(tdir, p, f); err != nil {
+			t.Errorf("release held %s ticket: %v", kind, err)
+		}
+	}
+}
+
 func spawnWaiter(t *testing.T, dir, pref, kind string, s *Session, claim abstract.MiB) func() {
 	t.Helper()
-	want := countPref(dir, pref) + 1
+	want := countPref(t, dir, pref) + 1
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan *abstract.Failure, 1)
 	go func() { rel, _, f := acquireAny(kind, ctx, dir, s, claim, 0); _ = rel(); done <- f }()
 	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(time.Millisecond) {
-		if countPref(dir, pref) >= want {
+		if countPref(t, dir, pref) >= want {
 			return func() { cancel(); <-done }
 		}
 		select {
@@ -119,6 +175,7 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 	}{
 		{"empty_unbounded", 0, 0, false, false, false, false, false, false, nil},
 		{"empty_bounded", 2, 4, false, false, false, false, false, false, nil},
+		{"execwait_only", 2, 4, false, false, false, false, true, false, nil},
 		{"exec_only", 2, 4, true, false, false, false, false, false, nil},
 		{"exec_execwait_wait", 2, 4, true, false, true, false, true, false, nil},
 		{"sess_execwait", 2, 4, false, true, false, false, true, false, nil},
@@ -180,9 +237,14 @@ func TestFormalTicketsAdmissionAndQuotas(t *testing.T) {
 				pref, kind string
 				claim      abstract.MiB
 			}{{c.w, "wait-", "check", 4}, {c.sw, "slot-wait-", "slot", 4}, {c.ew, "exec-wait-", "exec", 0}} {
-				if w.on {
-					stops = append(stops, spawnWaiter(t, dir, w.pref, w.kind, sess, w.claim))
+				if !w.on {
+					continue
 				}
+				if w.kind == "exec" && !c.exec && !c.sess && len(held) == 0 {
+					stops = append(stops, holdTicket(t, dir, "exec-wait", 0))
+					continue
+				}
+				stops = append(stops, spawnWaiter(t, dir, w.pref, w.kind, sess, w.claim))
 			}
 			if c.swapAfter {
 				_ = held[0].Release()
@@ -347,6 +409,7 @@ func TestFormalTicketsDeadlineAndCleanup(t *testing.T) {
 		{"slot", "slot-wait-", true}, {"conc", "slot-wait-", true}, {"exec", "exec-wait-", false},
 	} {
 		t.Run(e.kind, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			setLimits(t, dir, 1, 4)
 			var sess *Session
@@ -370,10 +433,26 @@ func TestFormalTicketsDeadlineAndCleanup(t *testing.T) {
 			}
 			assertNoWaiters := func(step string) {
 				for _, p := range []string{"wait-", "slot-wait-", "exec-wait-"} {
-					if n := countPref(dir, p); n != 0 {
+					if n := countPref(t, dir, p); n != 0 {
 						t.Fatalf("I4 %s leaked %d %q ticket(s)", step, n, p)
 					}
 				}
+			}
+			waitForWaiter := func(step string, stop func(), done <-chan *abstract.Failure) {
+				for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(time.Millisecond) {
+					if countPref(t, dir, e.pref) >= 1 {
+						return
+					}
+					select {
+					case f := <-done:
+						stop()
+						t.Fatalf("I4 %s exited before creating %q ticket: %+v", step, e.pref, f)
+					default:
+					}
+				}
+				stop()
+				<-done
+				t.Fatalf("I4 %s timeout waiting for %q ticket", step, e.pref)
 			}
 			cctx, cancel := context.WithCancel(bg)
 			cancel()
@@ -385,31 +464,28 @@ func TestFormalTicketsDeadlineAndCleanup(t *testing.T) {
 			assertNoWaiters("pre-deadline")
 			assertFail(t, "I4 maxQueueWait", run(bg, 40*time.Millisecond), abstract.ErrQueueTimedOut, true)
 			assertNoWaiters("maxQueueWait")
+
 			for _, cancelMode := range []bool{true, false} {
-				wctx, wc := context.WithTimeout(bg, 45*time.Millisecond)
+				var wctx context.Context
+				var stop func()
+				step, wantKind, wantRetry := "mid-wait deadline", abstract.ErrTimedOut, true
 				if cancelMode {
-					wc()
-					wctx, wc = context.WithCancel(bg)
+					wctx, stop = context.WithCancel(bg)
+					step, wantKind, wantRetry = "mid-wait cancel", abstract.ErrCanceled, false
+				} else {
+					mc := newManualDeadlineCtx(bg)
+					wctx, stop = mc, mc.expire
 				}
 				done := make(chan *abstract.Failure, 1)
 				go func() { done <- run(wctx, 0) }()
-				if cancelMode {
-					if e.pref != "" {
-						waitPref(t, dir, e.pref, 1)
-					} else {
-						time.Sleep(15 * time.Millisecond)
-					}
-					wc()
-				}
-				f := <-done
-				wc()
-				if cancelMode {
-					assertFail(t, "I4 mid-wait cancel", f, abstract.ErrCanceled, false)
-					assertNoWaiters("mid-wait cancel")
+				if e.pref != "" {
+					waitForWaiter(step, stop, done)
 				} else {
-					assertFail(t, "I4 mid-wait deadline", f, abstract.ErrTimedOut, true)
-					assertNoWaiters("mid-wait deadline")
+					time.Sleep(15 * time.Millisecond)
 				}
+				stop()
+				assertFail(t, "I4 "+step, <-done, wantKind, wantRetry)
+				assertNoWaiters(step)
 			}
 		})
 	}
