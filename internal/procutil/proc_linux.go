@@ -4,6 +4,7 @@ package procutil
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
@@ -48,46 +49,62 @@ func KillGroup(p *os.Process) error {
 	return nil
 }
 
+var waitidNoWait = func(pid int) syscall.Errno {
+	const pPID = 1
+	var siginfo [16]uint64
+	flags := uintptr(syscall.WEXITED | syscall.WNOWAIT)
+	for {
+		_, _, errno := syscall.Syscall6(
+			syscall.SYS_WAITID,
+			pPID,
+			uintptr(pid),
+			uintptr(unsafe.Pointer(&siginfo[0])),
+			flags,
+			0,
+			0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		return errno
+	}
+}
+
 // WaitAndSweep waits for cmd to exit and kills any surviving descendants in
-// process group -pgid before reaping cmd. Using waitid(P_PID, pid, ...,
-// WEXITED|WNOWAIT) holds the leader as an unreaped zombie until the -pgid
-// SIGKILL and beforeReap callback complete, preventing PID/PGID reuse races,
-// post-reap watchdog races, and cmd.Wait pipe-drain hangs from leaked children.
+// process group -pgid before reaping cmd, running beforeReap before cmd.Wait
+// so watchdogs stop before the leader PID can be reused. On waitid failure it
+// still kills the process group (unless ECHILD) and runs beforeReap before
+// reaping.
 func WaitAndSweep(cmd *exec.Cmd, pid, pgid int, beforeReap func()) error {
 	if cmd == nil {
 		return nil
 	}
-	waited := false
-	if pid > 0 && pgid > 0 && pgid != syscall.Getpgrp() {
-		const pPID = 1
-		var siginfo [16]uint64 // 128 bytes: sizeof(siginfo_t) on Linux.
-		flags := uintptr(syscall.WEXITED | syscall.WNOWAIT)
-		for {
-			_, _, errno := syscall.Syscall6(
-				syscall.SYS_WAITID,
-				pPID,
-				uintptr(pid),
-				uintptr(unsafe.Pointer(&siginfo[0])),
-				flags,
-				0,
-				0,
-			)
-			if errno == syscall.EINTR {
-				continue
-			}
-			waited = errno == 0
-			break
+	var waitidErr error
+	if pid > 0 {
+		errno := waitidNoWait(pid)
+		if errno != 0 {
+			waitidErr = errno
 		}
-		if waited {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			if beforeReap != nil {
-				beforeReap()
+		if errno != syscall.ECHILD {
+			if pgid > 0 && pgid != syscall.Getpgrp() {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			} else if errno != 0 && cmd.Process != nil {
+				_ = cmd.Process.Kill()
 			}
+		}
+		if beforeReap != nil {
+			beforeReap()
 		}
 	}
 	err := cmd.Wait()
-	if !waited && beforeReap != nil {
+	if pid <= 0 && beforeReap != nil {
 		beforeReap()
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if waitidErr != nil {
+		return fmt.Errorf("waitid pid %d: %w", pid, waitidErr)
+	}
+	return nil
 }
