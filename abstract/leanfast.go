@@ -78,11 +78,10 @@ type CheckRequest struct {
 }
 
 type ModuleResult struct {
-	// Skipped marks a module left unchecked because an upstream dependency failed.
-	Skipped        bool
 	Module         ModuleName
 	File           FilePath
 	Passed         bool
+	Skipped        bool
 	ModuleCacheHit bool
 	TheoremsTotal  int
 	TheoremsReused int

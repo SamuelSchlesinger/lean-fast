@@ -33,6 +33,7 @@ type moduleResultJSON struct {
 	Module         string           `json:"module"`
 	File           string           `json:"file"`
 	Passed         bool             `json:"passed"`
+	Skipped        bool             `json:"skipped"`
 	ModuleCacheHit bool             `json:"module_cache_hit"`
 	TheoremsTotal  int              `json:"theorems_total"`
 	TheoremsReused int              `json:"theorems_reused"`
@@ -173,6 +174,7 @@ func writeCheckJSON(w io.Writer, res abstract.CheckResult) {
 			Module:         string(m.Module),
 			File:           string(m.File),
 			Passed:         m.Passed,
+			Skipped:        m.Skipped,
 			ModuleCacheHit: m.ModuleCacheHit,
 			TheoremsTotal:  m.TheoremsTotal,
 			TheoremsReused: m.TheoremsReused,
