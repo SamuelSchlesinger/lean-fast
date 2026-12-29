@@ -1112,7 +1112,8 @@ func TestDonorSilentSorryReelaboratesForExport(t *testing.T) {
 
 	proj := makeRealLeanProject(t, "donor-silent-sorry", map[string]string{
 		"Sample/Dep.lean":  "theorem depThm (a b : Nat) : a + b = b + a := Nat.add_comm a b\n",
-		"Sample/Main.lean": "import Sample.Dep\ntheorem mainThm (a b : Nat) : a + b = b + a := depThm a b\n",
+		"Sample/Main.lean":      "import Sample.Dep\ntheorem mainThm (a b : Nat) : a + b = b + a := depThm a b\n",
+		"Sample/AConsumer.lean": "import Sample.Main\ntheorem consumerThm (a b : Nat) : a + b = b + a := mainThm a b\n",
 	})
 	donorLib := filepath.Join(proj, ".lake", "build", "lib", "lean")
 	if err := os.MkdirAll(filepath.Join(donorLib, "Sample"), 0o755); err != nil {
@@ -1188,7 +1189,8 @@ func TestExportOleanDirRealLean(t *testing.T) {
 			"theorem depThm2 (x : Nat) : x + 0 = x := by simp",
 			"",
 		}, "\n"),
-		"Sample/Main.lean": "import Sample.Dep\ntheorem mainThm (a b : Nat) : a + b = b + a := depThm a b\n",
+		"Sample/Main.lean":      "import Sample.Dep\ntheorem mainThm (a b : Nat) : a + b = b + a := depThm a b\n",
+		"Sample/AConsumer.lean": "import Sample.Main\ntheorem consumerThm (a b : Nat) : a + b = b + a := mainThm a b\n",
 	})
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	cfg := abstract.Config{
@@ -1244,6 +1246,26 @@ func TestExportOleanDirRealLean(t *testing.T) {
 	if !strings.Contains(axOut, "'depThm'") || !strings.Contains(axOut, "'mainThm'") {
 		t.Fatalf("unexpected #print axioms output:\n%s", axOut)
 	}
+	assertMonotonicExportMTimes := func(dir string) {
+		t.Helper()
+		statMT := func(rel string) time.Time {
+			fi, err := os.Stat(filepath.Join(dir, rel))
+			if err != nil {
+				t.Fatalf("stat %s: %v", rel, err)
+			}
+			return fi.ModTime()
+		}
+		tDep := statMT(filepath.Join("Sample", "Dep.olean"))
+		tMain := statMT(filepath.Join("Sample", "Main.olean"))
+		tCons := statMT(filepath.Join("Sample", "AConsumer.olean"))
+		if tDep.After(tMain) {
+			t.Fatalf("exported Dep.olean (%v) newer than Main.olean (%v)", tDep, tMain)
+		}
+		if tMain.After(tCons) {
+			t.Fatalf("exported Main.olean (%v) newer than AConsumer.olean (%v)", tMain, tCons)
+		}
+	}
+	assertMonotonicExportMTimes(exportDir)
 
 	exportDir2 := filepath.Join(t.TempDir(), "exported-cached")
 	staleOlean := filepath.Join(exportDir2, "Sample", "Stale.olean")
@@ -1268,6 +1290,7 @@ func TestExportOleanDirRealLean(t *testing.T) {
 			t.Fatalf("expected unstubbed CAS cache hit on second export run, got %+v", mr)
 		}
 	}
+	assertMonotonicExportMTimes(exportDir2)
 	partialRes := Check(ctx, cfg, abstract.CheckRequest{
 		Targets:         []abstract.FilePath{"Sample/Dep.lean"},
 		SkipReverseDeps: true,
@@ -1312,5 +1335,100 @@ func TestExportOleanDirRealLean(t *testing.T) {
 	}
 	if _, err := os.Stat(failDir); !os.IsNotExist(err) {
 		t.Fatalf("failing check must not create exportDir %q", failDir)
+	}
+}
+
+func TestOrderExportModulesTopological(t *testing.T) {
+	resolved := map[string]workspace.ResolvedModuleArtifact{
+		"Pkg.A_Consumer": {},
+		"Pkg.B_Consumer": {},
+		"Pkg.M_Mid":      {},
+		"Pkg.Z_Prelude":  {},
+	}
+	deps := map[string][]string{
+		"Pkg.A_Consumer": {"Pkg.M_Mid", "External.Ignored"},
+		"Pkg.B_Consumer": {"Pkg.Z_Prelude"},
+		"Pkg.M_Mid":      {"Pkg.Z_Prelude", "Pkg.Z_Prelude"},
+		"Pkg.Z_Prelude":  nil,
+	}
+	got := orderExportModules(resolved, deps)
+	want := []string{"Pkg.Z_Prelude", "Pkg.B_Consumer", "Pkg.M_Mid", "Pkg.A_Consumer"}
+	if len(got) != len(want) {
+		t.Fatalf("orderExportModules len = %d (%v), want %v", len(got), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("orderExportModules = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestExportOleanDirTopologicalOrderAndMonotonicMTime(t *testing.T) {
+	srcRoot := t.TempDir()
+	outDir := filepath.Join(t.TempDir(), "exported")
+
+	makeArt := func(mod string) workspace.ResolvedModuleArtifact {
+		base := workspace.ModuleArtifactBase(srcRoot, mod)
+		if err := os.MkdirAll(filepath.Dir(base), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(base, []byte("olean-"+mod), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return workspace.ResolvedModuleArtifact{
+			Module:        mod,
+			BaseOleanPath: base,
+			OleanParts:    []string{base},
+			Unstubbed:     true,
+		}
+	}
+
+	resolved := map[string]workspace.ResolvedModuleArtifact{
+		"Pkg.A_Top":     makeArt("Pkg.A_Top"),
+		"Pkg.M_Mid":     makeArt("Pkg.M_Mid"),
+		"Pkg.Z_Prelude": makeArt("Pkg.Z_Prelude"),
+	}
+	deps := map[string][]string{
+		"Pkg.A_Top":     {"Pkg.M_Mid"},
+		"Pkg.M_Mid":     {"Pkg.Z_Prelude"},
+		"Pkg.Z_Prelude": nil,
+	}
+
+	var renameOrder []string
+	origRename := exportRenameFile
+	t.Cleanup(func() { exportRenameFile = origRename })
+	exportRenameFile = func(oldpath, newpath string) error {
+		renameOrder = append(renameOrder, filepath.Base(newpath))
+		return origRename(oldpath, newpath)
+	}
+
+	if f := exportResolvedArtifactsOrdered(context.Background(), outDir, resolved, deps, true); f != nil {
+		t.Fatalf("exportResolvedArtifactsOrdered failed: %+v", f)
+	}
+	wantOrder := []string{"Z_Prelude.olean", "M_Mid.olean", "A_Top.olean"}
+	if len(renameOrder) != len(wantOrder) {
+		t.Fatalf("renameOrder = %v, want %v", renameOrder, wantOrder)
+	}
+	for i := range wantOrder {
+		if renameOrder[i] != wantOrder[i] {
+			t.Fatalf("renameOrder = %v, want %v", renameOrder, wantOrder)
+		}
+	}
+
+	statMTime := func(mod string) time.Time {
+		fi, err := os.Stat(workspace.ModuleArtifactBase(outDir, mod))
+		if err != nil {
+			t.Fatalf("stat %s: %v", mod, err)
+		}
+		return fi.ModTime()
+	}
+	tPre := statMTime("Pkg.Z_Prelude")
+	tMid := statMTime("Pkg.M_Mid")
+	tTop := statMTime("Pkg.A_Top")
+	if tPre.After(tMid) {
+		t.Fatalf("dependency Z_Prelude mtime (%v) is newer than importer M_Mid (%v)", tPre, tMid)
+	}
+	if tMid.After(tTop) {
+		t.Fatalf("dependency M_Mid mtime (%v) is newer than importer A_Top (%v)", tMid, tTop)
 	}
 }
