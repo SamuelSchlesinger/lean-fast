@@ -15,6 +15,86 @@ private def isStubSafeModuleLinter (n : Name) : Bool :=
 def canonicalLinterName (n : Name) : Name :=
   (Lean.privateToUserName? n).getD n
 
+private def headerStatefulModuleName : Name := `Mathlib.Tactic.Linter.Header
+private def headerLinterCanonName : Name := `Mathlib.Linter.Style.Header.headerLinter
+
+private partial def exprCallsHeaderRegisterStatefulLinter (e : Expr) : Bool :=
+  match e with
+  | .mdata _ body => exprCallsHeaderRegisterStatefulLinter body
+  | .letE _ _ _ body _ => exprCallsHeaderRegisterStatefulLinter body
+  | .app .. =>
+    let fn := e.getAppFn
+    let args := e.getAppArgs
+    if fn.isConstOf ``Lean.Elab.Command.registerStatefulLinter then
+      args.size == 5 &&
+      args[0]!.isConstOf ``Bool &&
+      args[1]!.isConstOf ``Unit &&
+      args[2]!.isConstOf ``Bool.true &&
+      args[4]!.getUsedConstants.any (fun c => canonicalLinterName c == headerLinterCanonName)
+    else if fn.isConstOf ``Bind.bind && args.size >= 5 then
+      exprCallsHeaderRegisterStatefulLinter args[4]!
+    else if (fn.isConstOf ``SeqLeft.seqLeft || fn.isConstOf ``SeqRight.seqRight) && args.size >= 5 then
+      exprCallsHeaderRegisterStatefulLinter args[4]!
+    else if fn.isConstOf ``Functor.map && args.size >= 6 then
+      exprCallsHeaderRegisterStatefulLinter args[5]!
+    else
+      false
+  | _ => false
+
+-- A normal import in a module hides private declarations, including anonymous
+-- initializers. Inspect the same artifact chain without importing private names
+-- into the environment that elaborates the user's code or executing initializers.
+private def checkPrivateHeaderInit (arts : NameMap ImportArtifacts) (decl : Name) : IO Bool := do
+  try
+    let paths ← match arts.find? headerStatefulModuleName with
+      | some art =>
+        let ps := art.oleanParts (inServer := true)
+        if ps.size == 3 then
+          pure ps
+        else if let some base := ps[0]? then
+          pure #[base, OLeanLevel.server.adjustFileName base, OLeanLevel.private.adjustFileName base]
+        else
+          return false
+      | none => do
+        let base ← Lean.findOLean headerStatefulModuleName
+        pure #[base, OLeanLevel.server.adjustFileName base, OLeanLevel.private.adjustFileName base]
+    let parts ← Lean.readModuleDataParts paths
+    let some (data, _) := parts.back? | return false
+    let some (.defnInfo di) := data.constants.find? (·.name == decl) | return false
+    return exprCallsHeaderRegisterStatefulLinter di.value
+  catch _ =>
+    return false
+
+-- Pigeonhole verification for Mathlib's `Header.lean` stateful linter:
+-- Lean core's `StatefulLinterEntry` carries no name field, so stateful linters remain
+-- fail-closed except when:
+-- 1. Zero stateful linters were registered before `processHeaderCore`,
+-- 2. Exactly one stateful linter exists after `processHeaderCore`, and
+-- 3. `Mathlib.Tactic.Linter.Header` is imported with an active comptime anonymous
+--    `regularInitAttr` initializer that unconditionally calls `registerStatefulLinter`
+--    with `(σ := Bool, τ := Unit, init := true)` and delegates to `headerLinter`.
+-- Because that initializer unconditionally pushed >= 1 entry and the total count is 1,
+-- no other stateful linter can be registered. `Check.lean` keeps `wasFirstPostHeader`
+-- uncached so `headerLinter` always runs on the first non-`set_option` command, after
+-- which `Header.lean`'s `atStart` state is permanently `false` (no-op).
+def verifyAuditedHeaderStatefulOnly
+    (baseEnv : Environment) (arts : NameMap ImportArtifacts)
+    (preHeaderCount postHeaderCount : Nat) : IO Bool := do
+  if preHeaderCount != 0 || postHeaderCount != 1 then return false
+  let some idx := baseEnv.getModuleIdx? headerStatefulModuleName | return false
+  let envPriv := baseEnv.setExporting false
+  let entries := Lean.regularInitAttr.ext.getModuleEntries baseEnv idx
+  let ir := Lean.regularInitAttr.ext.getModuleIREntries baseEnv idx
+  for (decl, initDecl) in entries ++ ir.filter (!entries.contains ·) do
+    unless initDecl.isAnonymous && Lean.getIRPhases baseEnv decl != .runtime do continue
+    match envPriv.find? decl with
+    | some (.defnInfo di) =>
+      if exprCallsHeaderRegisterStatefulLinter di.value then return true
+    | none =>
+      if ← checkPrivateHeaderInit arts decl then return true
+    | _ => continue
+  return false
+
 private def auditedPureCommandLinters : NameSet :=
   [
     `Batteries.Linter.UnreachableTactic.unreachableTacticLinter,
@@ -110,7 +190,8 @@ partial def cmdTouchesProcessGlobalRefs
   return false
 
 def shouldBypassProofCache
-    (coreCmdLinters : NameSet) (env : Environment) (opts : Options) : IO Bool := do
+    (coreCmdLinters : NameSet) (auditedHeaderStatefulOnly : Bool)
+    (env : Environment) (opts : Options) : IO Bool := do
   for l in (← Command.lintersRef.get) do
     let canon := canonicalLinterName l.name
     if coreCmdLinters.contains canon || auditedPureCommandLinters.contains canon then
@@ -120,7 +201,8 @@ def shouldBypassProofCache
         return true
     else
       return true
-  if !(← Command.statefulLintersRef.get).isEmpty then
+  let statefulLinters ← Command.statefulLintersRef.get
+  if !statefulLinters.isEmpty && !(auditedHeaderStatefulOnly && statefulLinters.size == 1) then
     return true
   for m in (← Command.moduleLintersRef.get) do
     if !isStubSafeModuleLinter m.name then
