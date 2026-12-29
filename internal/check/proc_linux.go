@@ -36,17 +36,53 @@ func killPGID(pgid, pid int) error {
 const maxPidfdDepth = 16
 
 var (
-	errPidfdFallback  = errors.New("pidfd fallback to /proc")
 	pidfdOpenFn       = pidfdOpen
 	pidfdSendSignalFn = pidfdSendSignal
 	pidfdCloseFn      = syscall.Close
+	killPIDFn         = syscall.Kill
+	devNullPathNul    = [...]byte{'/', 'd', 'e', 'v', '/', 'n', 'u', 'l', 'l', 0}
+	emergencyFDMu     sync.RWMutex
+	emergencyFDs      = [2]int{-1, -1}
 )
+
+func init() {
+	emergencyFDMu.Lock()
+	refillEmergencyFDsLocked()
+	emergencyFDMu.Unlock()
+}
+
+func refillEmergencyFDsLocked() {
+	for i := range emergencyFDs {
+		if emergencyFDs[i] < 0 {
+			if fd, err := openAtNul(linuxATFDCWD, devNullPathNul[:], syscall.O_RDONLY); err == nil {
+				emergencyFDs[i] = fd
+			}
+		}
+	}
+}
+
+func acquireEmergencyFDs() func() {
+	emergencyFDMu.Lock()
+	for i := range emergencyFDs {
+		if emergencyFDs[i] >= 0 {
+			_ = syscall.Close(emergencyFDs[i])
+			emergencyFDs[i] = -1
+		}
+	}
+	return func() {
+		refillEmergencyFDsLocked()
+		emergencyFDMu.Unlock()
+	}
+}
+
+func isFDErr(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)
+}
 
 func isPidfdFallbackErr(err error) bool {
 	return errors.Is(err, syscall.ENOSYS) ||
 		errors.Is(err, syscall.EPERM) ||
-		errors.Is(err, syscall.EMFILE) ||
-		errors.Is(err, syscall.ENFILE)
+		isFDErr(err)
 }
 
 func killProcessTree(rootPID int) error {
@@ -54,43 +90,44 @@ func killProcessTree(rootPID int) error {
 	if rootPID <= 0 || rootPID == selfPID {
 		return nil
 	}
-	err := killProcessTreePidfd(rootPID, selfPID)
-	if errors.Is(err, errPidfdFallback) {
-		return killProcessTreeProc(rootPID, selfPID)
-	}
-	return err
-}
-
-func killProcessTreePidfd(rootPID, selfPID int) error {
+	emergencyFDMu.RLock()
 	rootFD, err := pidfdOpenFn(rootPID)
 	if err != nil {
+		emergencyFDMu.RUnlock()
 		if isPidfdFallbackErr(err) {
-			return errPidfdFallback
+			return killProcessTreeProc(rootPID, selfPID, -1, false)
 		}
 		return err
 	}
 	defer func() { _ = pidfdCloseFn(rootFD) }()
 	if err := pidfdSendSignalFn(rootFD, 0); err != nil {
+		emergencyFDMu.RUnlock()
 		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM) {
-			return errPidfdFallback
+			return killProcessTreeProc(rootPID, selfPID, rootFD, false)
 		}
 		return err
 	}
 	visited := map[int]struct{}{rootPID: {}}
-	return killSubtreePidfd(rootPID, rootFD, 0, selfPID, visited)
+	err, fallback := killSubtreePidfd(rootPID, rootFD, 0, selfPID, visited)
+	emergencyFDMu.RUnlock()
+	if fallback {
+		return preferErr(err, killProcessTreeProc(rootPID, selfPID, rootFD, true))
+	}
+	return err
 }
 
-func killSubtreePidfd(curPID, curFD, depth, selfPID int, visited map[int]struct{}) error {
+func killSubtreePidfd(curPID, curFD, depth, selfPID int, visited map[int]struct{}) (error, bool) {
 	if err := pidfdSendSignalFn(curFD, 0); err != nil {
 		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM) {
-			return errPidfdFallback
+			return nil, true
 		}
-		return nil
+		return err, false
 	}
 	children, rErr := readProcChildrenChecked(curPID)
 	if rErr != nil {
-		return errPidfdFallback
+		return nil, true
 	}
+	var firstErr error
 	for _, child := range children {
 		if child <= 0 || child == selfPID {
 			continue
@@ -101,69 +138,192 @@ func killSubtreePidfd(curPID, curFD, depth, selfPID int, visited map[int]struct{
 		if depth >= maxPidfdDepth {
 			if err := pidfdSendSignalFn(curFD, 0); err != nil {
 				if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM) {
-					return errPidfdFallback
+					return firstErr, true
 				}
 				break
 			}
 			if sErr := killSubtreeProcVerified(child, curPID, selfPID, visited); sErr != nil {
-				return errPidfdFallback
+				if isFDErr(sErr) {
+					return firstErr, true
+				}
+				if !errors.Is(sErr, syscall.ESRCH) && firstErr == nil {
+					firstErr = sErr
+				}
 			}
 			continue
 		}
 		childFD, cErr := pidfdOpenFn(child)
 		if cErr != nil {
 			if isPidfdFallbackErr(cErr) {
-				return errPidfdFallback
+				return firstErr, true
+			}
+			if !errors.Is(cErr, syscall.ESRCH) && firstErr == nil {
+				firstErr = cErr
 			}
 			continue
 		}
 		ppid, _, ok, statErr := readProcStatPPIDAndStart(child)
 		if statErr != nil {
 			_ = pidfdCloseFn(childFD)
-			return errPidfdFallback
+			return firstErr, true
 		}
 		probeErr := pidfdSendSignalFn(curFD, 0)
 		if errors.Is(probeErr, syscall.ENOSYS) || errors.Is(probeErr, syscall.EPERM) {
 			_ = pidfdCloseFn(childFD)
-			return errPidfdFallback
+			return firstErr, true
 		}
 		if !ok || ppid != curPID || probeErr != nil {
 			_ = pidfdCloseFn(childFD)
 			continue
 		}
 		visited[child] = struct{}{}
-		subErr := killSubtreePidfd(child, childFD, depth+1, selfPID, visited)
+		subErr, fb := killSubtreePidfd(child, childFD, depth+1, selfPID, visited)
 		_ = pidfdCloseFn(childFD)
-		if errors.Is(subErr, errPidfdFallback) {
-			return errPidfdFallback
+		if subErr != nil && !errors.Is(subErr, syscall.ESRCH) && firstErr == nil {
+			firstErr = subErr
+		}
+		if fb {
+			return firstErr, true
 		}
 	}
 	kErr := pidfdSendSignalFn(curFD, syscall.SIGKILL)
 	if errors.Is(kErr, syscall.ENOSYS) || errors.Is(kErr, syscall.EPERM) {
-		return errPidfdFallback
+		return firstErr, true
 	}
-	return kErr
+	if kErr != nil {
+		if errors.Is(kErr, syscall.ESRCH) {
+			return preferErr(firstErr, kErr), false
+		}
+		return kErr, false
+	}
+	return firstErr, false
 }
 
-func killProcessTreeProc(rootPID, selfPID int) error {
+func readPidfdPID(fd int) (int, error) {
+	var pathBuf [48]byte
+	b := strconv.AppendInt(append(pathBuf[:0], "/proc/self/fdinfo/"...), int64(fd), 10)
+	infoFD, err := openAtNul(linuxATFDCWD, append(b, 0), syscall.O_RDONLY)
+	if err != nil {
+		return 0, err
+	}
+	defer syscall.Close(infoFD)
+	sc := procScratchPool.Get().(*procScratch)
+	defer putProcScratch(sc)
+	data, ok := readProcFD(infoFD, sc.readBuf[:], 0, false)
+	if !ok {
+		return 0, syscall.EIO
+	}
+	s := unsafe.String(unsafe.SliceData(data), len(data))
+	for len(s) > 0 {
+		line := s
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			line = s[:nl]
+			s = s[nl+1:]
+		} else {
+			s = ""
+		}
+		if strings.HasPrefix(line, "Pid:") {
+			tok, _ := nextASCIIField(line, len("Pid:"))
+			pid, pErr := strconv.Atoi(tok)
+			if pErr != nil {
+				return 0, pErr
+			}
+			return pid, nil
+		}
+	}
+	return 0, syscall.EINVAL
+}
+
+func pidfdMatchesPID(rootFD, rootPID int, canSignal bool) (bool, error) {
+	if canSignal {
+		err := pidfdSendSignalFn(rootFD, 0)
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, syscall.ESRCH) {
+			return false, nil
+		}
+		if !errors.Is(err, syscall.ENOSYS) && !errors.Is(err, syscall.EPERM) {
+			return false, err
+		}
+	}
+	pid, err := readPidfdPID(rootFD)
+	if err != nil {
+		return false, err
+	}
+	return pid == rootPID, nil
+}
+
+func preferErr(primary, fallback error) error {
+	if primary != nil {
+		return primary
+	}
+	return fallback
+}
+
+func killProcessTreeProc(rootPID, selfPID, rootFD int, canSignalRootFD bool) error {
+	release := acquireEmergencyFDs()
+	defer release()
+
 	_, rootStart, ok, statErr := readProcStatPPIDAndStart(rootPID)
 	if statErr != nil {
+		if rootFD >= 0 && canSignalRootFD {
+			if kErr := pidfdSendSignalFn(rootFD, syscall.SIGKILL); kErr != nil && !errors.Is(kErr, syscall.ESRCH) {
+				return kErr
+			}
+		}
 		return statErr
 	}
 	if !ok {
 		return syscall.ESRCH
 	}
+	if rootFD >= 0 {
+		alive, aliveErr := pidfdMatchesPID(rootFD, rootPID, canSignalRootFD)
+		if aliveErr != nil {
+			if canSignalRootFD {
+				_ = pidfdSendSignalFn(rootFD, syscall.SIGKILL)
+			}
+			return aliveErr
+		}
+		if !alive {
+			return syscall.ESRCH
+		}
+	}
+
 	visited := map[int]struct{}{rootPID: {}}
 	childErr := killChildrenProc(rootPID, rootStart, selfPID, visited)
-	if _, curStart, ok, sErr := readProcStatPPIDAndStart(rootPID); sErr != nil {
-		return sErr
-	} else if !ok || curStart != rootStart {
-		if childErr != nil {
+
+	if rootFD >= 0 && canSignalRootFD {
+		kErr := pidfdSendSignalFn(rootFD, syscall.SIGKILL)
+		if kErr == nil {
 			return childErr
 		}
-		return syscall.ESRCH
+		if !errors.Is(kErr, syscall.ENOSYS) && !errors.Is(kErr, syscall.EPERM) {
+			if errors.Is(kErr, syscall.ESRCH) {
+				return preferErr(childErr, kErr)
+			}
+			return kErr
+		}
 	}
-	if kErr := syscall.Kill(rootPID, syscall.SIGKILL); kErr != nil {
+
+	if _, curStart, ok, sErr := readProcStatPPIDAndStart(rootPID); sErr != nil {
+		return preferErr(childErr, sErr)
+	} else if !ok || curStart != rootStart {
+		return preferErr(childErr, syscall.ESRCH)
+	}
+	if rootFD >= 0 {
+		alive, aliveErr := pidfdMatchesPID(rootFD, rootPID, false)
+		if aliveErr != nil {
+			return preferErr(childErr, aliveErr)
+		}
+		if !alive {
+			return preferErr(childErr, syscall.ESRCH)
+		}
+	}
+	if kErr := killPIDFn(rootPID, syscall.SIGKILL); kErr != nil {
+		if errors.Is(kErr, syscall.ESRCH) {
+			return preferErr(childErr, kErr)
+		}
 		return kErr
 	}
 	return childErr
@@ -209,7 +369,9 @@ func killSubtreeProcVerified(pid, expectedPPID, selfPID int, visited map[int]str
 	if !ok || curPPID != expectedPPID || curStart != startTime {
 		return firstErr
 	}
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+	if kErr := killPIDFn(pid, syscall.SIGKILL); kErr != nil && !errors.Is(kErr, syscall.ESRCH) && firstErr == nil {
+		firstErr = kErr
+	}
 	return firstErr
 }
 
