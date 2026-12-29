@@ -743,30 +743,30 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("stateful_linter_header_pigeonhole_and_fail_closed", func(t *testing.T) {
-		compileExternalMod := func(projDir, pkgDirName, relSrc, src string) {
-			t.Helper()
-			pkgRoot := filepath.Join(projDir, ".lake", "packages", pkgDirName)
-			srcPath := filepath.Join(pkgRoot, filepath.FromSlash(relSrc))
-			libRoot := filepath.Join(pkgRoot, ".lake", "build", "lib", "lean")
-			oleanPath := filepath.Join(libRoot, filepath.FromSlash(strings.TrimSuffix(relSrc, ".lean")+".olean"))
-			if err := os.MkdirAll(filepath.Dir(srcPath), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Dir(oleanPath), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.Command(tc.Sysroot.BinLean(), "-R", pkgRoot, "-o", oleanPath, srcPath)
-			cmd.Dir = pkgRoot
-			cmd.Env = toolchain.StripUnsafeToolchainEnv(os.Environ(), nil)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("compile external %s failed: %v\n%s", relSrc, err, string(out))
-			}
+	compileExternalMod := func(t *testing.T, projDir, pkgDirName, relSrc, src string) {
+		t.Helper()
+		pkgRoot := filepath.Join(projDir, ".lake", "packages", pkgDirName)
+		srcPath := filepath.Join(pkgRoot, filepath.FromSlash(relSrc))
+		libRoot := filepath.Join(pkgRoot, ".lake", "build", "lib", "lean")
+		oleanPath := filepath.Join(libRoot, filepath.FromSlash(strings.TrimSuffix(relSrc, ".lean")+".olean"))
+		if err := os.MkdirAll(filepath.Dir(srcPath), 0o755); err != nil {
+			t.Fatal(err)
 		}
+		if err := os.MkdirAll(filepath.Dir(oleanPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(tc.Sysroot.BinLean(), "-R", pkgRoot, "-o", oleanPath, srcPath)
+		cmd.Dir = pkgRoot
+		cmd.Env = toolchain.StripUnsafeToolchainEnv(os.Environ(), nil)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("compile external %s failed: %v\n%s", relSrc, err, string(out))
+		}
+	}
 
+	t.Run("stateful_linter_header_pigeonhole_and_fail_closed", func(t *testing.T) {
 		headerMod := strings.Join([]string{
 			"module",
 			"public meta import Lean",
@@ -806,8 +806,8 @@ func TestRealLeanEndToEnd(t *testing.T) {
 			"Sample/UseBoth.lean":    "import Mathlib.Tactic.Linter.Header\nimport ExtraPkg.ExtraStateful\n" + baseBody,
 			"Sample/UseUnknown.lean": "import ExtraPkg.ExtraStateful\n" + baseBody,
 		})
-		compileExternalMod(proj, "mathlib", "Mathlib/Tactic/Linter/Header.lean", headerMod)
-		compileExternalMod(proj, "extrapkg", "ExtraPkg/ExtraStateful.lean", extraMod)
+		compileExternalMod(t, proj, "mathlib", "Mathlib/Tactic/Linter/Header.lean", headerMod)
+		compileExternalMod(t, proj, "extrapkg", "ExtraPkg/ExtraStateful.lean", extraMod)
 
 		cacheDir := filepath.Join(t.TempDir(), "cache")
 		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
@@ -960,7 +960,7 @@ func TestRealLeanEndToEnd(t *testing.T) {
 			"lake-manifest.json":   spoofManifest,
 			"Sample/UseSpoof.lean": moduleHeader + baseBody,
 		})
-		compileExternalMod(spoofProj, "mathlib", "Mathlib/Tactic/Linter/Header.lean", spoofHeader)
+		compileExternalMod(t, spoofProj, "mathlib", "Mathlib/Tactic/Linter/Header.lean", spoofHeader)
 		spoofCache := filepath.Join(t.TempDir(), "spoof-cache")
 		spoofCfg := abstract.Config{ProjectDir: abstract.DirPath(spoofProj), CacheDir: abstract.DirPath(spoofCache)}
 		s1 := Check(ctx, spoofCfg, abstract.CheckRequest{
@@ -984,6 +984,165 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		ms2 := findModuleResult(t, s2, "Sample.UseSpoof")
 		if ms2.TheoremsReused != 0 {
 			t.Fatalf("spoofed Header stateful linter MUST fail closed with TheoremsReused=0, got %+v", ms2)
+		}
+	})
+
+	t.Run("mathlib_v437_command_linter_allowlist", func(t *testing.T) {
+		syntaxMod := strings.Join([]string{
+			"import Lean",
+			"open Lean Elab Command",
+			"namespace Mathlib.Linter",
+			"def syntaxBasedLinter : Linter where",
+			"  run stx := do",
+			"    if stx.isOfKind ``Parser.Command.declaration then",
+			"      logWarningAt stx \"synthetic syntax-based warning\"",
+			"initialize addLinter syntaxBasedLinter",
+			"end Mathlib.Linter",
+			"",
+		}, "\n")
+		longDeclMod := strings.Join([]string{
+			"import Lean",
+			"open Lean Elab Command",
+			"namespace Mathlib.Linter.LongDeclaration",
+			"def checkLongDeclarations : Linter where",
+			"  run stx := do",
+			"    if stx.isOfKind ``Parser.Command.declaration then",
+			"      logWarningAt stx \"synthetic long-decl warning\"",
+			"initialize addLinter checkLongDeclarations",
+			"end Mathlib.Linter.LongDeclaration",
+			"",
+		}, "\n")
+		numProjMod := strings.Join([]string{
+			"import Lean",
+			"open Lean Elab Command",
+			"namespace Mathlib.Linter",
+			"def numericProjections : Linter where",
+			"  run _ := pure ()",
+			"initialize addLinter numericProjections",
+			"end Mathlib.Linter",
+			"",
+		}, "\n")
+		manifest := `{"name":"sample","lakeDir":".lake","packagesDir":".lake/packages","packages":[{"name":"mathlib","rev":"test-v437-linters-1","type":"git","url":"https://example.invalid/mathlib"}]}`
+		syntaxBodyV1 := strings.Join([]string{
+			"import Mathlib.Tactic.Linter.SyntaxBased",
+			"structure Box where",
+			"  val : Nat",
+			"def helper : Nat := 1",
+			"instance : Inhabited Box := ⟨⟨helper⟩⟩",
+			"theorem t1 : True := by",
+			"  guard_expr (default : Box).val =~ 1",
+			"  trivial",
+			"theorem t2 : 1 + 1 = 2 := rfl",
+			"",
+		}, "\n")
+		longBodyV1 := strings.Join([]string{
+			"import Mathlib.Tactic.Linter.LongDeclaration",
+			"def anchor : Nat := 0",
+			"theorem t1 : True := trivial",
+			"theorem t2 : 1 + 1 = 2 := rfl",
+			"",
+		}, "\n")
+		numProjBodyV1 := strings.Join([]string{
+			"import Mathlib.Tactic.Linter.NumericProjections",
+			"def anchor : Nat := 0",
+			"theorem t1 : True := trivial",
+			"theorem t2 : 1 + 1 = 2 := rfl",
+			"",
+		}, "\n")
+
+		proj := makeRealLeanProject(t, "v437-linters", map[string]string{
+			"lake-manifest.json":       manifest,
+			"Sample/UseSyntax.lean":    syntaxBodyV1,
+			"Sample/UseLongDecl.lean":  longBodyV1,
+			"Sample/UseNumProj.lean":   numProjBodyV1,
+		})
+		compileExternalMod(t, proj, "mathlib", "Mathlib/Tactic/Linter/SyntaxBased.lean", syntaxMod)
+		compileExternalMod(t, proj, "mathlib", "Mathlib/Tactic/Linter/LongDeclaration.lean", longDeclMod)
+		compileExternalMod(t, proj, "mathlib", "Mathlib/Tactic/Linter/NumericProjections.lean", numProjMod)
+
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		hasWarningAtLine := func(m abstract.ModuleResult, line int, needle string) bool {
+			for _, d := range m.Diagnostics {
+				if d.Severity == abstract.SeverityWarning && d.Line == line && strings.Contains(d.Message, needle) {
+					return true
+				}
+			}
+			return false
+		}
+
+		r1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets: []abstract.FilePath{
+				"Sample/UseSyntax.lean",
+				"Sample/UseLongDecl.lean",
+				"Sample/UseNumProj.lean",
+			},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r1.Passed || r1.Failure != nil {
+			t.Fatalf("warm run failed: %+v", r1)
+		}
+
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "UseSyntax.lean"), []byte(syntaxBodyV1+"theorem t3 : 2 + 2 = 4 := rfl\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "UseLongDecl.lean"), []byte(strings.Replace(longBodyV1, "theorem t1", "\n\ntheorem t1", 1)+"theorem t3 : 2 + 2 = 4 := rfl\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "UseNumProj.lean"), []byte(numProjBodyV1+"theorem t3 : 2 + 2 = 4 := rfl\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		r2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets: []abstract.FilePath{
+				"Sample/UseSyntax.lean",
+				"Sample/UseLongDecl.lean",
+				"Sample/UseNumProj.lean",
+			},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r2.Passed || r2.Failure != nil {
+			t.Fatalf("reuse run failed: %+v", r2)
+		}
+		ms := findModuleResult(t, r2, "Sample.UseSyntax")
+		if ms.TheoremsReused < 2 || !hasWarningAtLine(ms, 6, "synthetic syntax-based warning") || !hasWarningAtLine(ms, 9, "synthetic syntax-based warning") {
+			t.Fatalf("syntaxBasedLinter should allow proof reuse and replay cached warnings on t1/t2, got %+v", ms)
+		}
+		ml := findModuleResult(t, r2, "Sample.UseLongDecl")
+		if ml.TheoremsReused < 2 || !hasWarningAtLine(ml, 5, "synthetic long-decl warning") || !hasWarningAtLine(ml, 6, "synthetic long-decl warning") {
+			t.Fatalf("checkLongDeclarations should allow proof reuse and replay shifted cached warnings on t1/t2, got %+v", ml)
+		}
+		mn := findModuleResult(t, r2, "Sample.UseNumProj")
+		if mn.TheoremsReused != 0 {
+			t.Fatalf("numericProjections MUST remain excluded with TheoremsReused=0, got %+v", mn)
+		}
+
+		time.Sleep(15 * time.Millisecond)
+		brokenSyntax := strings.Replace(syntaxBodyV1, "def helper : Nat := 1", "def helper : Nat := 2", 1)
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "UseSyntax.lean"), []byte(brokenSyntax), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r3 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/UseSyntax.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if r3.Failure != nil || r3.Passed {
+			t.Fatalf("mutating helper under syntaxBasedLinter + guard_expr must fail cleanly, got %+v", r3)
+		}
+		ms3 := findModuleResult(t, r3, "Sample.UseSyntax")
+		hasGuardErr := false
+		for _, d := range ms3.Diagnostics {
+			if d.Severity == abstract.SeverityError && strings.Contains(d.Message, "is not definitionally equal") {
+				hasGuardErr = true
+				break
+			}
+		}
+		if !hasGuardErr {
+			t.Fatalf("expected guard_expr defeq error on mutated helper, got %+v", ms3)
 		}
 	})
 
