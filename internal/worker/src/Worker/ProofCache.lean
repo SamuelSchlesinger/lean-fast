@@ -112,6 +112,9 @@ structure ProofCacheRecord where
   sorryDecls   : Array Name
   diags        : Array CachedTheoremDiag
 
+def ProofCacheRecord.hasSorry (r : ProofCacheRecord) : Bool :=
+  !r.sorryDecls.isEmpty || r.diags.any (·.isSorry)
+
 private def recordToJson (r : ProofCacheRecord) : Json :=
   Json.mkObj [
     ("added", Json.arr <| r.addedDecls.map fun d => Json.mkObj [
@@ -181,7 +184,8 @@ def ProofCache.lookup (pc : ProofCache) (keyHex : String) : IO (Array ProofCache
 def ProofCache.stageRecord (pc : ProofCache) (keyHex : String) (rec : ProofCacheRecord) : IO String := do
   let existing ← pc.lookup keyHex
   let names := rec.addedDecls.map (·.name)
-  let filtered := existing.filter (fun r => r.addedDecls.map (·.name) != names)
+  let filtered := existing.filter fun r =>
+    r.addedDecls.map (·.name) != names && !r.hasSorry
   let updated := (#[rec] ++ filtered).extract 0 4
   pc.mem.atomically do
     let m ← get
@@ -196,7 +200,7 @@ def computeProofCacheKeyHex
     (toolchainDigest externalEnvDigest localModAutoDigest trackedInputsDigest : String)
     (isModule : Bool) (modName : Name) (pkgName : String)
     (scopeFp fileAutoDigest identHash spanDigest : ByteArray) : String := Id.run do
-  let mut b := HashBuf.putStr HashBuf.empty "LFPCv6_KEY2"
+  let mut b := HashBuf.putStr HashBuf.empty "LFPCv6_KEY3"
   b := HashBuf.putStr b toolchainDigest
   b := HashBuf.putStr b externalEnvDigest
   b := HashBuf.putStr b localModAutoDigest
@@ -301,7 +305,7 @@ def tryReplayCachedTheorem
   let envPub := preState.env.setExporting true
   let preGen := preState.env.constGen
   for rec in recs do
-    if rec.addedDecls.isEmpty then continue
+    if rec.addedDecls.isEmpty || rec.hasSorry then continue
     if rec.addedDecls.any (fun d => isForeignPrivateDecl mainMod d.name) then continue
     if rec.addedDecls.any (fun d => (envPriv.findAsync? d.name (skipRealize := true)).isSome) then continue
     if rec.fieldLookups.any (fun (n, names) => resolveFieldCandidates envPriv n != names) then continue
@@ -367,7 +371,6 @@ def buildTheoremCacheRecord?
     (preEnv postEnv : Environment)
     (addedTop : Array AsyncConstantInfo)
     (addedFull : Array ConstantInfo)
-    (sorryOwners : Array Name)
     (surfaceConsts : Array Name) (elabDeps : Except IO.Error ElabDeps)
     (localModIdxs : Std.HashSet ModuleIdx)
     (memoRef : IO.Ref MerkleState)
@@ -423,7 +426,9 @@ def buildTheoremCacheRecord?
   let postPriv := postEnv.setExporting false
   let mut declAxioms : Array (Name × Array Name) := #[]
   for a in addedTop do
-    let axs ← collectDeclAxiomsMemo postPriv localAxiomOverlay axMemoRef a.name
+    let (axs, hasLocalSorry) ← collectDeclAxiomsAndLocalSorryMemo postPriv localAxiomOverlay axMemoRef a.name
+    if hasLocalSorry then
+      return none
     declAxioms := declAxioms.push (a.name, axs)
 
   let mut depArr : Array (Name × String) := #[]
@@ -435,7 +440,7 @@ def buildTheoremCacheRecord?
     depSigs := depArr
     fieldLookups
     declAxioms
-    sorryDecls := sorryOwners
+    sorryDecls := #[]
     diags := cachedDiags
   }
 

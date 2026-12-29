@@ -371,9 +371,9 @@ def runCheck
             if sorryOwners.isEmpty && cmdHadSorryMsg && addedTop.isEmpty then
               sorrySt := { sorrySt with count := sorrySt.count + 1 }
             if let some m := miss? then
-              if !req.noCache && !parseHadErr && !bypassProofCache then
+              if !req.noCache && !parseHadErr && !bypassProofCache && !hasErrors && sorryOwners.isEmpty && !cmdHadSorryMsg then
                 if let some rec ← buildTheoremCacheRecord?
-                    ictx m.anchorByte m.clampedEnd preEnv postEnv addedTop addedFull sorryOwners
+                    ictx m.anchorByte m.clampedEnd preEnv postEnv addedTop addedFull
                     m.surfaceConsts raw.elabDeps.get localModIdxs phase2Memo localAxiomOverlay axMemoRef cmdMsgs then
                   pendingProofStores := pendingProofStores.push (m.keyHex, rec)
           else if cmdHadSorryMsg then

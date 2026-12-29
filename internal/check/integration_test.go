@@ -533,6 +533,215 @@ func TestRealLeanEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("no_stale_sorry_cache_after_fixing_private_helper", func(t *testing.T) {
+		brokenSrc := strings.Join([]string{
+			"def pre_anchor : Nat := 1",
+			"theorem first_ok : True := trivial",
+			"private theorem helper_err (n : Nat) : n + 0 = n := by unknown_tactic_typo",
+			"private theorem helper_sorry (n : Nat) : 0 + n = n := by sorry",
+			"theorem downstream_after_err (n : Nat) : n + 0 = n := by",
+			"  exact helper_err n",
+			"theorem downstream_after_sorry (n : Nat) : 0 + n = n := by",
+			"  exact helper_sorry n",
+			"theorem downstream_own_sorry : 1 = 1 := by sorry",
+			"theorem clean_after_err : 3 = 3 := by decide",
+			"",
+		}, "\n")
+		proj := makeRealLeanProject(t, "stale-sorry", map[string]string{
+			"Sample/Proofs.lean": brokenSrc,
+		})
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		r1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Proofs.lean"},
+			DenySorry:       true,
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if r1.Passed || r1.Failure != nil {
+			t.Fatalf("expected broken helper run to fail verification cleanly, got %+v", r1)
+		}
+
+		fixedSrc := strings.Join([]string{
+			"def pre_anchor : Nat := 1",
+			"theorem first_ok : True := trivial",
+			"private theorem helper_err (n : Nat) : n + 0 = n := by omega",
+			"private theorem helper_sorry (n : Nat) : 0 + n = n := by omega",
+			"theorem downstream_after_err (n : Nat) : n + 0 = n := by",
+			"  exact helper_err n",
+			"theorem downstream_after_sorry (n : Nat) : 0 + n = n := by",
+			"  exact helper_sorry n",
+			"theorem downstream_own_sorry : 1 = 1 := by decide",
+			"theorem clean_after_err : 3 = 3 := by decide",
+			"",
+		}, "\n")
+		targetPath := filepath.Join(proj, "Sample", "Proofs.lean")
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(targetPath, []byte(fixedSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Proofs.lean"},
+			DenySorry:       true,
+			FailOnWarning:   true,
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r2.Passed || r2.Failure != nil {
+			t.Fatalf("fixed file must pass DenySorry+FailOnWarning without stale sorry cache: %+v", r2)
+		}
+		m2 := findModuleResult(t, r2, "Sample.Proofs")
+		for _, d := range m2.Diagnostics {
+			if d.IsSorry {
+				t.Fatalf("unexpected stale sorry diagnostic after fixing helper: %+v", d)
+			}
+		}
+		if m2.TheoremsReused != 1 {
+			t.Fatalf("expected only first_ok above error (1 theorem) to reuse on run 2, got %+v", m2)
+		}
+
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(targetPath, []byte(fixedSrc+"theorem extra_clean : 2 + 2 = 4 := rfl\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r3 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Proofs.lean"},
+			DenySorry:       true,
+			FailOnWarning:   true,
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !r3.Passed || r3.Failure != nil {
+			t.Fatalf("run 3 failed: %+v", r3)
+		}
+		m3 := findModuleResult(t, r3, "Sample.Proofs")
+		if m3.TheoremsReused < 5 {
+			t.Fatalf("expected fixed clean theorems to be reused on run 3, got %+v", m3)
+		}
+	})
+
+	t.Run("sorry_only_helper_not_cached_and_stubbed_import_reuses", func(t *testing.T) {
+		// Part 1: error-free file with a sorry-only private helper must not cache the helper,
+		// a theorem depending on it, or a directly sorry theorem, while still caching an
+		// unrelated clean theorem in the same file.
+		sorryOnlySrc := strings.Join([]string{
+			"def anchor : Nat := 1",
+			"private theorem helper_sorry (n : Nat) : 0 + n = n := by sorry",
+			"theorem uses_helper_sorry (n : Nat) : 0 + n = n := helper_sorry n",
+			"theorem own_sorry : 1 = 1 := by sorry",
+			"theorem unrelated_clean : 2 = 2 := rfl",
+			"",
+		}, "\n")
+		// Part 2: upstream module whose theorem gets replayed/stubbed in .olean; downstream
+		// clean theorem calling it must still cache and reuse across edits.
+		upSrc := strings.Join([]string{
+			"def up_anchor : Nat := 1",
+			"theorem up_thm : 1 + 1 = 2 := rfl",
+			"theorem up_tail : 3 = 3 := rfl",
+			"",
+		}, "\n")
+		downSrc := strings.Join([]string{
+			"import Sample.Up",
+			"def down_anchor : Nat := 1",
+			"theorem down_uses_up : 1 + 1 = 2 := up_thm",
+			"theorem down_tail : 4 = 4 := rfl",
+			"",
+		}, "\n")
+		proj := makeRealLeanProject(t, "sorry-and-stub-import", map[string]string{
+			"Sample/SorryOnly.lean": sorryOnlySrc,
+			"Sample/Up.lean":        upSrc,
+			"Sample/Down.lean":      downSrc,
+		})
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		cfg := abstract.Config{ProjectDir: abstract.DirPath(proj), CacheDir: abstract.DirPath(cacheDir)}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		// Run 1 on SorryOnly without DenySorry so it succeeds with sorry warnings.
+		s1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/SorryOnly.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !s1.Passed || s1.Failure != nil {
+			t.Fatalf("sorry-only run 1 failed: %+v", s1)
+		}
+
+		// Fix both sorries; only unrelated_clean may reuse (uses_helper_sorry was not cached).
+		fixedSorryOnly := strings.Join([]string{
+			"def anchor : Nat := 1",
+			"private theorem helper_sorry (n : Nat) : 0 + n = n := by omega",
+			"theorem uses_helper_sorry (n : Nat) : 0 + n = n := helper_sorry n",
+			"theorem own_sorry : 1 = 1 := by decide",
+			"theorem unrelated_clean : 2 = 2 := rfl",
+			"",
+		}, "\n")
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "SorryOnly.lean"), []byte(fixedSorryOnly), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/SorryOnly.lean"},
+			DenySorry:       true,
+			FailOnWarning:   true,
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !s2.Passed || s2.Failure != nil {
+			t.Fatalf("fixed sorry-only run 2 failed: %+v", s2)
+		}
+		ms2 := findModuleResult(t, s2, "Sample.SorryOnly")
+		if ms2.TheoremsReused != 1 {
+			t.Fatalf("expected only unrelated_clean (1 theorem) to reuse after fixing sorry-only helper, got %+v", ms2)
+		}
+
+		// Populate Up's proof cache, then edit up_tail so up_thm replays as a sorryAx stub in Up.olean.
+		u1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Up.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !u1.Passed || u1.Failure != nil {
+			t.Fatalf("Up run 1 failed: %+v", u1)
+		}
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "Up.lean"), []byte(strings.Replace(upSrc, "3 = 3", "3 + 0 = 3", 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		u2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Up.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !u2.Passed || u2.Failure != nil {
+			t.Fatalf("Up run 2 failed: %+v", u2)
+		}
+		if mu2 := findModuleResult(t, u2, "Sample.Up"); mu2.TheoremsReused < 1 {
+			t.Fatalf("expected Sample.Up to replay up_thm as stub on run 2, got %+v", mu2)
+		}
+
+		// Now check Down against the stubbed Up.olean, then edit down_tail and verify down_uses_up reuses.
+		d1 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Down.lean"},
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !d1.Passed || d1.Failure != nil {
+			t.Fatalf("Down run 1 failed: %+v", d1)
+		}
+		time.Sleep(15 * time.Millisecond)
+		if err := os.WriteFile(filepath.Join(proj, "Sample", "Down.lean"), []byte(strings.Replace(downSrc, "4 = 4", "4 + 0 = 4", 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d2 := Check(ctx, cfg, abstract.CheckRequest{
+			Targets:         []abstract.FilePath{"Sample/Down.lean"},
+			DenySorry:       true,
+			FailOnWarning:   true,
+			SkipReverseDeps: true,
+		}, withWorkerBinary(workerBin))
+		if !d2.Passed || d2.Failure != nil {
+			t.Fatalf("Down run 2 failed: %+v", d2)
+		}
+		if md2 := findModuleResult(t, d2, "Sample.Down"); md2.TheoremsReused < 1 {
+			t.Fatalf("expected clean downstream theorem importing stubbed upstream theorem to reuse, got %+v", md2)
+		}
+	})
+
 	if live := countLiveWorkerProcesses(t, workerBin); live != 0 {
 		t.Fatalf("leaked %d lean-fast-worker processes at end of integration suite", live)
 	}
