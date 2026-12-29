@@ -88,6 +88,78 @@ func manifestPkgLibDir(baseRoot, pkgsRoot string, pkg manifestPackage) string {
 	return filepath.Join(pkgDir, ".lake", "build", "lib", "lean")
 }
 
+func donorRootPackageName(pkgDir string, cachedManifest *manifestInfo, readManifest bool) string {
+	if cachedManifest != nil {
+		if n := strings.TrimSpace(lakefile.TrimGuillemets(cachedManifest.Name)); n != "" {
+			return n
+		}
+	} else if readManifest {
+		if m, err := lakefile.ReadManifest(pkgDir); err == nil && m != nil {
+			if n := strings.TrimSpace(lakefile.TrimGuillemets(m.Name)); n != "" {
+				return n
+			}
+		}
+	}
+	if cfg, err := lakefile.LoadDeclarative(pkgDir); err == nil && cfg != nil {
+		if n := strings.TrimSpace(lakefile.TrimGuillemets(cfg.PkgName)); n != "" {
+			return n
+		}
+	}
+	return ""
+}
+
+// donorRootPkgLibDir resolves `<donorRoot>/<subDir>/.lake/build/lib/lean` when donorRoot itself
+// is a verified checkout of manifest dependency wp (matching package name and git rev or path).
+func donorRootPkgLibDir(ctx context.Context, projRoot, donorRoot string, donorManifest *manifestInfo, wp manifestPackage) (string, bool) {
+	if donorRoot == "" || donorRoot == projRoot {
+		return "", false
+	}
+	wantName := strings.TrimSpace(lakefile.TrimGuillemets(wp.Name))
+	if wantName == "" {
+		return "", false
+	}
+	pkgDir := donorRoot
+	pkgManifest := donorManifest
+	readManifest := false
+	if sub := strings.TrimSpace(wp.SubDir); sub != "" {
+		relSub := filepath.Clean(filepath.FromSlash(sub))
+		if !IsCleanSubpath(relSub) {
+			return "", false
+		}
+		pkgDir = filepath.Join(donorRoot, relSub)
+		realDonor, err1 := toolchain.CanonicalPathAllowMissingTail(donorRoot)
+		realPkg, err2 := toolchain.CanonicalPathAllowMissingTail(pkgDir)
+		if err1 != nil || err2 != nil {
+			return "", false
+		}
+		relReal, rErr := filepath.Rel(realDonor, realPkg)
+		if rErr != nil || !IsCleanSubpath(relReal) {
+			return "", false
+		}
+		pkgManifest = nil
+		readManifest = true
+	}
+	if donorRootPackageName(pkgDir, pkgManifest, readManifest) != wantName {
+		return "", false
+	}
+	if wp.Type == "path" {
+		if projRoot == "" {
+			return "", false
+		}
+		wSrc, err1 := toolchain.CanonicalPathAllowMissingTail(manifestPkgSourceDir(projRoot, wp))
+		dSrc, err2 := toolchain.CanonicalPathAllowMissingTail(donorRoot)
+		if err1 != nil || err2 != nil || wSrc != dSrc {
+			return "", false
+		}
+	} else {
+		wantRev := strings.ToLower(strings.TrimSpace(wp.Rev))
+		if wantRev == "" || gitExactDirHeadCommit(ctx, donorRoot) != wantRev {
+			return "", false
+		}
+	}
+	return filepath.Join(pkgDir, ".lake", "build", "lib", "lean"), true
+}
+
 // manifestPkgMatchesDonor reports whether wt's manifest package wp is revision/path-identical to dp.
 func manifestPkgMatchesDonor(projRoot, donorRoot string, wp, dp manifestPackage) bool {
 	if wp.Type != dp.Type || wp.SubDir != dp.SubDir || wp.ConfigFile != dp.ConfigFile || wp.Scope != dp.Scope || wp.Copy != dp.Copy {
@@ -155,7 +227,7 @@ func resolveDonorAndPackages(
 	if err != nil {
 		return "", nil, "", "", nil, err
 	}
-	pkgs := resolvePackageSearchDirs(donorPackageSources{
+	pkgs := resolvePackageSearchDirs(ctx, donorPackageSources{
 		projRoot:      projRoot,
 		wtManifest:    wtManifest,
 		donorRoot:     chosenDonor,
@@ -315,7 +387,7 @@ type packageSearchDirs struct {
 // resolvePackageSearchDirs finds each worktree manifest package's built lib dir, preferring
 // direct path packages, then donor packages with matching revisions, then the worktree's own
 // packages dir. Without a project root it falls back to every donor package.
-func resolvePackageSearchDirs(s donorPackageSources) packageSearchDirs {
+func resolvePackageSearchDirs(ctx context.Context, s donorPackageSources) packageSearchDirs {
 	out := packageSearchDirs{allManifestRevsMatch: true}
 	seenDir := make(map[string]bool)
 	addSearch := func(dir string) bool {
@@ -365,10 +437,17 @@ func resolvePackageSearchDirs(s donorPackageSources) packageSearchDirs {
 					}
 				} else {
 					dp, hasDP := donorPkgs[wp.Name]
-					if !hasDP || !manifestPkgMatchesDonor(projRoot, chosenDonor, wp, dp) {
+					if hasDP && manifestPkgMatchesDonor(projRoot, chosenDonor, wp, dp) {
+						if addSearch(manifestPkgLibDir(chosenDonor, donorPkgsRoot, dp)) {
+							found = true
+						}
+					} else {
 						out.allManifestRevsMatch = false
-					} else if addSearch(manifestPkgLibDir(chosenDonor, donorPkgsRoot, dp)) {
-						found = true
+						if rootLibDir, ok := donorRootPkgLibDir(ctx, projRoot, chosenDonor, s.donorManifest, wp); ok {
+							if addSearch(rootLibDir) {
+								found = true
+							}
+						}
 					}
 				}
 			} else if !isPathDirect {

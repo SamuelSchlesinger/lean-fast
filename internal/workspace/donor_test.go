@@ -1488,3 +1488,324 @@ func TestChooseDonorSkipsIncompatibleManifestBaseline(t *testing.T) {
 		}
 	})
 }
+
+func TestSharedDepsDonorRootPackage(t *testing.T) {
+	const revOther = "2222222222222222222222222222222222222222"
+	const revTrans = "3333333333333333333333333333333333333333"
+
+	hasDir := func(dirs []ReadOnlySearchDir, want string) bool {
+		cleanWant := filepath.Clean(want)
+		for _, d := range dirs {
+			if filepath.Clean(string(d)) == cleanWant {
+				return true
+			}
+		}
+		return false
+	}
+
+	initGitRepo := func(t *testing.T, dir string) string {
+		t.Helper()
+		mustWriteFile(t, filepath.Join(dir, "README.md"), "seed\n")
+		runGit(t, dir, "init")
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", "seed")
+		return runGit(t, dir, "rev-parse", "HEAD")
+	}
+
+	makeWTManifest := func(dep manifestPackage) *manifestInfo {
+		return &manifestInfo{
+			Name:        "downstream",
+			PackagesDir: ".lake/packages",
+			Packages: []manifestPackage{
+				dep,
+				{Name: "trans", Type: "git", URL: "https://example.invalid/trans", Rev: revTrans},
+			},
+		}
+	}
+
+	t.Run("git_branch_and_guillemet_name", func(t *testing.T) {
+		root := t.TempDir()
+		proj := filepath.Join(root, "proj")
+		donor := filepath.Join(root, "donor")
+		donorRootLib := filepath.Join(donor, ".lake", "build", "lib", "lean")
+		donorTransLib := filepath.Join(donor, ".lake", "packages", "trans", ".lake", "build", "lib", "lean")
+		for _, d := range []string{proj, donorRootLib, donorTransLib} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		revA := initGitRepo(t, donor)
+
+		res := resolvePackageSearchDirs(t.Context(), donorPackageSources{
+			projRoot: proj,
+			wtManifest: makeWTManifest(manifestPackage{
+				Name: "my-dep", Type: "git", URL: "https://example.invalid/my-dep", Rev: revA,
+			}),
+			donorRoot: donor,
+			donorManifest: &manifestInfo{
+				Name:        "\u00abmy-dep\u00bb",
+				PackagesDir: ".lake/packages",
+				Packages: []manifestPackage{
+					{Name: "trans", Type: "git", URL: "https://example.invalid/trans", Rev: revTrans},
+				},
+			},
+		})
+		if len(res.missing) != 0 {
+			t.Fatalf("expected no missing packages, got %v", res.missing)
+		}
+		if !hasDir(res.searchDirs, donorRootLib) {
+			t.Fatalf("expected donor root lib %s in searchDirs %v", donorRootLib, res.searchDirs)
+		}
+		if !hasDir(res.searchDirs, donorTransLib) {
+			t.Fatalf("expected donor transitive lib %s in searchDirs %v", donorTransLib, res.searchDirs)
+		}
+		if res.allManifestRevsMatch {
+			t.Fatal("expected allManifestRevsMatch=false when donor is a dependency root package")
+		}
+	})
+
+	t.Run("git_detached_head_and_linked_worktree", func(t *testing.T) {
+		root := t.TempDir()
+		proj := filepath.Join(root, "proj")
+		primary := filepath.Join(root, "primary")
+		wt := filepath.Join(root, "donor-wt")
+		if err := os.MkdirAll(proj, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		revA := initGitRepo(t, primary)
+		runGit(t, primary, "pack-refs", "--all")
+		runGit(t, primary, "worktree", "add", "--detach", wt, revA)
+		wtLib := filepath.Join(wt, ".lake", "build", "lib", "lean")
+		if err := os.MkdirAll(wtLib, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		res := resolvePackageSearchDirs(t.Context(), donorPackageSources{
+			projRoot: proj,
+			wtManifest: &manifestInfo{
+				Name:        "downstream",
+				PackagesDir: ".lake/packages",
+				Packages:    []manifestPackage{{Name: "my-dep", Type: "git", Rev: strings.ToUpper(revA)}},
+			},
+			donorRoot:     wt,
+			donorManifest: &manifestInfo{Name: "\u00abmy-dep\u00bb", PackagesDir: ".lake/packages"},
+		})
+		if len(res.missing) != 0 || !hasDir(res.searchDirs, wtLib) {
+			t.Fatalf("expected linked worktree detached HEAD match, got searchDirs=%v missing=%v", res.searchDirs, res.missing)
+		}
+	})
+
+	t.Run("git_rev_name_and_parent_repo_mismatch_fail_closed", func(t *testing.T) {
+		root := t.TempDir()
+		proj := filepath.Join(root, "proj")
+		donor := filepath.Join(root, "donor")
+		donorRootLib := filepath.Join(donor, ".lake", "build", "lib", "lean")
+		nestedDir := filepath.Join(donor, "nested")
+		nestedLib := filepath.Join(nestedDir, ".lake", "build", "lib", "lean")
+		for _, d := range []string{proj, donorRootLib, nestedLib} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		revA := initGitRepo(t, donor)
+
+		resRev := resolvePackageSearchDirs(t.Context(), donorPackageSources{
+			projRoot: proj,
+			wtManifest: &manifestInfo{
+				Name:        "downstream",
+				PackagesDir: ".lake/packages",
+				Packages:    []manifestPackage{{Name: "my-dep", Type: "git", Rev: revOther}},
+			},
+			donorRoot:     donor,
+			donorManifest: &manifestInfo{Name: "my-dep", PackagesDir: ".lake/packages"},
+		})
+		if hasDir(resRev.searchDirs, donorRootLib) || len(resRev.missing) != 1 || resRev.missing[0] != "my-dep" {
+			t.Fatalf("expected rev mismatch to fail closed, got searchDirs=%v missing=%v", resRev.searchDirs, resRev.missing)
+		}
+
+		resName := resolvePackageSearchDirs(t.Context(), donorPackageSources{
+			projRoot: proj,
+			wtManifest: &manifestInfo{
+				Name:        "downstream",
+				PackagesDir: ".lake/packages",
+				Packages:    []manifestPackage{{Name: "my-dep", Type: "git", Rev: revA}},
+			},
+			donorRoot:     donor,
+			donorManifest: &manifestInfo{Name: "other-dep", PackagesDir: ".lake/packages"},
+		})
+		if hasDir(resName.searchDirs, donorRootLib) || len(resName.missing) != 1 || resName.missing[0] != "my-dep" {
+			t.Fatalf("expected name mismatch to fail closed, got searchDirs=%v missing=%v", resName.searchDirs, resName.missing)
+		}
+
+		// A subdirectory without its own .git marker (or with an invalid .git dir) must not inherit its parent repo's HEAD.
+		for _, subCase := range []struct {
+			name string
+			dir  string
+		}{
+			{"no_dot_git", nestedDir},
+			{"invalid_dot_git", filepath.Join(donor, "bogus-git")},
+		} {
+			if subCase.name == "invalid_dot_git" {
+				if err := os.MkdirAll(filepath.Join(subCase.dir, ".git"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(subCase.dir, ".lake", "build", "lib", "lean"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			resNested := resolvePackageSearchDirs(t.Context(), donorPackageSources{
+				projRoot: proj,
+				wtManifest: &manifestInfo{
+					Name:        "downstream",
+					PackagesDir: ".lake/packages",
+					Packages:    []manifestPackage{{Name: "my-dep", Type: "git", Rev: revA}},
+				},
+				donorRoot:     subCase.dir,
+				donorManifest: &manifestInfo{Name: "my-dep", PackagesDir: ".lake/packages"},
+			})
+			if len(resNested.searchDirs) != 0 || len(resNested.missing) != 1 || resNested.missing[0] != "my-dep" {
+				t.Fatalf("expected %s to fail closed, got searchDirs=%v missing=%v", subCase.name, resNested.searchDirs, resNested.missing)
+			}
+		}
+	})
+
+	t.Run("git_subdir_and_declarative_fallback", func(t *testing.T) {
+		root := t.TempDir()
+		proj := filepath.Join(root, "proj")
+		donor := filepath.Join(root, "donor")
+		subLib := filepath.Join(donor, "subpkg", ".lake", "build", "lib", "lean")
+		for _, d := range []string{proj, subLib} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustWriteFile(t, filepath.Join(donor, "subpkg", "lakefile.toml"), "name = \"sub-dep\"\n[[lean_lib]]\nname = \"SubDep\"\n")
+		revA := initGitRepo(t, donor)
+
+		resOK := resolvePackageSearchDirs(t.Context(), donorPackageSources{
+			projRoot: proj,
+			wtManifest: &manifestInfo{
+				Name:        "downstream",
+				PackagesDir: ".lake/packages",
+				Packages:    []manifestPackage{{Name: "sub-dep", Type: "git", Rev: revA, SubDir: "subpkg"}},
+			},
+			donorRoot: donor,
+		})
+		if len(resOK.missing) != 0 || !hasDir(resOK.searchDirs, subLib) {
+			t.Fatalf("expected subDir declarative match, got searchDirs=%v missing=%v", resOK.searchDirs, resOK.missing)
+		}
+
+		outside := filepath.Join(root, "outside")
+		if err := os.MkdirAll(filepath.Join(outside, ".lake", "build", "lib", "lean"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWriteFile(t, filepath.Join(outside, "lakefile.toml"), "name = \"sub-dep\"\n[[lean_lib]]\nname = \"SubDep\"\n")
+		if err := os.Symlink(outside, filepath.Join(donor, "sym-outside")); err != nil {
+			t.Fatal(err)
+		}
+		for _, badSub := range []string{"../outside", "subpkg/../../outside", "sym-outside"} {
+			resEscape := resolvePackageSearchDirs(t.Context(), donorPackageSources{
+				projRoot: proj,
+				wtManifest: &manifestInfo{
+					Name:        "downstream",
+					PackagesDir: ".lake/packages",
+					Packages:    []manifestPackage{{Name: "sub-dep", Type: "git", Rev: revA, SubDir: badSub}},
+				},
+				donorRoot: donor,
+			})
+			if len(resEscape.searchDirs) != 0 || len(resEscape.missing) != 1 {
+				t.Fatalf("expected subDir %q traversal to fail closed, got searchDirs=%v missing=%v", badSub, resEscape.searchDirs, resEscape.missing)
+			}
+		}
+	})
+
+	t.Run("path_copy_dep_match_and_mismatch", func(t *testing.T) {
+		root := t.TempDir()
+		proj := filepath.Join(root, "proj")
+		donor := filepath.Join(root, "my-dep")
+		donorRootLib := filepath.Join(donor, ".lake", "build", "lib", "lean")
+		for _, d := range []string{proj, donorRootLib} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		resOK := resolvePackageSearchDirs(t.Context(), donorPackageSources{
+			projRoot: proj,
+			wtManifest: &manifestInfo{
+				Name:        "downstream",
+				PackagesDir: ".lake/packages",
+				Packages:    []manifestPackage{{Name: "my-dep", Type: "path", Dir: "../my-dep", Copy: true}},
+			},
+			donorRoot:     donor,
+			donorManifest: &manifestInfo{Name: "\u00abmy-dep\u00bb", PackagesDir: ".lake/packages"},
+		})
+		if len(resOK.missing) != 0 || !hasDir(resOK.searchDirs, donorRootLib) {
+			t.Fatalf("expected path copy dep match, got searchDirs=%v missing=%v", resOK.searchDirs, resOK.missing)
+		}
+
+		resBad := resolvePackageSearchDirs(t.Context(), donorPackageSources{
+			projRoot: proj,
+			wtManifest: &manifestInfo{
+				Name:        "downstream",
+				PackagesDir: ".lake/packages",
+				Packages:    []manifestPackage{{Name: "my-dep", Type: "path", Dir: "../other-dir", Copy: true}},
+			},
+			donorRoot:     donor,
+			donorManifest: &manifestInfo{Name: "\u00abmy-dep\u00bb", PackagesDir: ".lake/packages"},
+		})
+		if hasDir(resBad.searchDirs, donorRootLib) || len(resBad.missing) != 1 {
+			t.Fatalf("expected mismatched path dep to fail closed, got searchDirs=%v missing=%v", resBad.searchDirs, resBad.missing)
+		}
+	})
+
+	t.Run("discover_project_shared_deps_donor_root_package", func(t *testing.T) {
+		tcID := mockTestToolchain(t)
+		cacheRoot := t.TempDir()
+		root := t.TempDir()
+		donor := filepath.Join(root, "dep-donor")
+		wt := filepath.Join(root, "downstream")
+
+		mustWriteFile(t, filepath.Join(donor, "lean-toolchain"), tcID+"\n")
+		mustWriteFile(t, filepath.Join(donor, "lakefile.toml"), "name = \"dep-donor\"\n[[lean_lib]]\nname = \"DepDonor\"\n")
+		mustWriteFile(t, filepath.Join(donor, "lake-manifest.json"), `{
+  "version": "1.2.0",
+  "name": "\u00abdep-donor\u00bb",
+  "lakeDir": ".lake",
+  "packagesDir": ".lake/packages",
+  "packages": []
+}`)
+		revA := initGitRepo(t, donor)
+		donorRootLib := filepath.Join(donor, ".lake", "build", "lib", "lean")
+		if err := os.MkdirAll(donorRootLib, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		mustWriteFile(t, filepath.Join(wt, "lean-toolchain"), tcID+"\n")
+		mustWriteFile(t, filepath.Join(wt, "lakefile.toml"), "name = \"downstream\"\n[[lean_lib]]\nname = \"Downstream\"\n")
+		mustWriteFile(t, filepath.Join(wt, "lake-manifest.json"), `{
+  "version": "1.2.0",
+  "name": "downstream",
+  "lakeDir": ".lake",
+  "packagesDir": ".lake/packages",
+  "packages": [
+    {"name": "dep-donor", "type": "git", "url": "https://example.invalid/dep-donor", "rev": "`+revA+`"}
+  ]
+}`)
+
+		layout, err := discoverProject(t.Context(), cacheRoot, wt, donor)
+		if err != nil {
+			t.Fatalf("DiscoverProject: %v", err)
+		}
+		realDonorLib := mustEvalSymlinks(t, donorRootLib)
+		if len(layout.MissingPackages) != 0 {
+			t.Fatalf("expected no missing packages, got %v", layout.MissingPackages)
+		}
+		if !hasDir(layout.PackageSearchDirs, realDonorLib) {
+			t.Fatalf("expected %s in PackageSearchDirs %v", realDonorLib, layout.PackageSearchDirs)
+		}
+		if layout.DonorLocalBuildDir != "" {
+			t.Fatalf("expected empty DonorLocalBuildDir for dependency root donor, got %q", layout.DonorLocalBuildDir)
+		}
+	})
+}
