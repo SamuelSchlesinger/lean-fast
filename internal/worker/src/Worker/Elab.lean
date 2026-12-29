@@ -215,7 +215,7 @@ private def constInfoHasSorry (cinfo : ConstantInfo) : Bool :=
     | .thmInfo v => v.value.hasSorry
     | _ => false
 
-private def findTopOwner? (topSet : NameSet) (n : Name) : Option Name :=
+def findTopOwner? (topSet : NameSet) (n : Name) : Option Name :=
   let findIn (cand : Name) : Option Name := Id.run do
     let mut cur := cand
     while !cur.isAnonymous do
