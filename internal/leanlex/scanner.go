@@ -335,9 +335,89 @@ func isIdentRune(r rune) bool {
 		(0x2100 <= r && r <= 0x214f)
 }
 
+func isHashCmdRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r)
+}
+
+func scanHashCmdEnd(s string, start int) int {
+	if start < 0 || start >= len(s) || s[start] != '#' {
+		return start
+	}
+	rem := s[start:]
+	switch {
+	case strings.HasPrefix(rem, "#eval!"):
+		return start + len("#eval!")
+	case strings.HasPrefix(rem, "#eval"):
+		return start + len("#eval")
+	case strings.HasPrefix(rem, "#guard") && (len(rem) == len("#guard") || rem[len("#guard")] != '_'):
+		return start + len("#guard")
+	}
+	end := start + 1
+	for end < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[end:])
+		if !isHashCmdRune(r) {
+			break
+		}
+		end += sz
+	}
+	if end == start+1 {
+		return start
+	}
+	return end
+}
+
+func isEvalHashCmd(tok string) bool {
+	return tok == "#eval" || tok == "#eval!" || tok == "#guard"
+}
+
+func containsEvalHashCmd(s string) bool {
+	for i := 0; i < len(s); {
+		idx := strings.IndexByte(s[i:], '#')
+		if idx < 0 {
+			return false
+		}
+		start := i + idx
+		if end := scanHashCmdEnd(s, start); end > start {
+			if isEvalHashCmd(s[start:end]) {
+				return true
+			}
+			i = end
+		} else {
+			i = start + 1
+		}
+	}
+	return false
+}
+
+func hasEvalOrGuardPrefixAtEnd(s string, i int) bool {
+	return strings.HasSuffix(s[:i], "#eval!") ||
+		strings.HasSuffix(s[:i], "#eval") ||
+		strings.HasSuffix(s[:i], "#guard")
+}
+
 func prevContinuesIdent(s string, i int) bool {
+	if i <= 0 || hasEvalOrGuardPrefixAtEnd(s, i) {
+		return false
+	}
 	r, _ := utf8.DecodeLastRuneInString(s[:i])
-	return r == '.' || isIdentRune(r)
+	if r == '.' {
+		return true
+	}
+	if !isIdentRune(r) {
+		return false
+	}
+	if r != '!' && r != '?' {
+		return true
+	}
+	j := i
+	for j > 0 && (s[j-1] == '!' || s[j-1] == '?') {
+		j--
+	}
+	if j == 0 || hasEvalOrGuardPrefixAtEnd(s, j) {
+		return false
+	}
+	pr, _ := utf8.DecodeLastRuneInString(s[:j])
+	return isIdentRune(pr)
 }
 
 func nextContinuesIdent(s string, i int) bool {
