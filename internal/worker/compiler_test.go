@@ -106,8 +106,21 @@ func TestWorkerCompilesCleanlyWithLean(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping live Lean worker compilation in -short mode")
 	}
+	checkWorkerWithLean(t, "leanprover/lean4:v4.36.0")
+}
+
+// Keep the project's default toolchain test mandatory. Additional worker compatibility
+// can be exercised without requiring a second elan installation on every developer machine.
+func TestWorkerLean438(t *testing.T) {
+	if testing.Short() || os.Getenv("LEAN_FAST_TEST_LEAN438") != "1" {
+		t.Skip("set LEAN_FAST_TEST_LEAN438=1 to run the Lean 4.38 worker test")
+	}
+	checkWorkerWithLean(t, "leanprover/lean4:v4.38.0-rc2")
+}
+
+func checkWorkerWithLean(t *testing.T, tcID string) {
+	t.Helper()
 	projDir := t.TempDir()
-	const tcID = "leanprover/lean4:v4.36.0"
 	if err := os.WriteFile(filepath.Join(projDir, "lean-toolchain"), []byte(tcID+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -154,6 +167,33 @@ func TestWorkerCompilesCleanlyWithLean(t *testing.T) {
 		}
 		if got := strings.TrimSpace(out.String()); got != "" {
 			t.Fatalf("Worker/%s.lean emitted unexpected compiler output/warnings:\n%s", mod, got)
+		}
+	}
+
+	if strings.HasSuffix(tcID, ":v4.38.0-rc2") {
+		probe := filepath.Join(checkDir, "Probe.lean")
+		const source = `import Worker.Hashing
+open Lean LeanFastWorker
+
+def bytes (b : List UInt8) := exprStructHex (.lit (.byteArrayVal ⟨b.toArray⟩))
+#guard bytes [0, 255] != bytes [0, 254]
+#guard bytes [0, 255] != bytes [0, 255, 0]
+#guard bytes [97] != exprStructHex (.lit (.strVal "a"))
+#guard bytes [97] != exprStructHex (.lit (.natVal 97))
+def flags (v : InductiveVal) := putInductiveFlags ByteArray.empty v
+#guard flags default != flags { (default : InductiveVal) with isImpredicative := true }
+#guard flags default != flags { (default : InductiveVal) with isK := true }
+#guard flags default != flags { (default : InductiveVal) with hasProjections := true }
+#guard flags default != flags { (default : InductiveVal) with hasEta := true }
+#guard flags default != flags { (default : InductiveVal) with hasLargeElim := true }
+`
+		if err := os.WriteFile(probe, []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(ctx, tc.Sysroot.BinLean(), "-DwarningAsError=true", probe)
+		cmd.Dir, cmd.Env = checkDir, cleanEnv
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("Lean 4.38 worker digest checks: %v\n%s", err, out)
 		}
 	}
 

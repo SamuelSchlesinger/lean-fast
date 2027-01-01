@@ -19,6 +19,28 @@ private def binderInfoByte : BinderInfo → UInt8
   | .strictImplicit => 2
   | .instImplicit => 3
 
+-- Select the eliminator supported by the host Lean at elaboration time. The old tags
+-- are stable. Lean 4.38 adds byte-array literals, which need a distinct, length-framed tag.
+private def putLiteral (l : Literal) : ByteArray :=
+  let nat := fun n => HashBuf.putNat (HashBuf.empty.push 9) n
+  let str := fun s => HashBuf.putStr (HashBuf.empty.push 10) s
+  let bytes := fun b => HashBuf.putBytes (HashBuf.empty.push 13) b
+  by
+    first
+    | exact Literal.casesOn (motive := fun _ => ByteArray) l nat str bytes
+    | exact Literal.casesOn (motive := fun _ => ByteArray) l nat str
+
+-- Keep the two declaration encoders in sync. Lean 4.38 removed isReflexive and
+-- stores five different flags in InductiveVal. Include every flag available on the host.
+def putInductiveFlags (b : ByteArray) (v : InductiveVal) : ByteArray :=
+  let b := HashBuf.putBool (HashBuf.putBool b v.isRec) v.isUnsafe
+  let b : ByteArray := by
+    first
+    | exact HashBuf.putBool b v.isReflexive
+    | exact [v.isImpredicative, v.isK, v.hasProjections, v.hasEta, v.hasLargeElim].foldl
+        HashBuf.putBool b
+  HashBuf.putBool b v.isNested
+
 -- Builtin `Expr.hash` ignores binder names and BinderInfo (`{x : α} -> P` vs `(x : α) -> P`),
 -- while naive recursion explodes on shared DAG subterms; `ExprStructMap` checks pointer/structural
 -- equality including BinderInfo so every distinct DAG node hashes once with full binder fidelity.
@@ -67,10 +89,7 @@ private partial def exprStructDigestM (e : Expr) : StateM (ExprStructMap ByteArr
       b := HashBuf.putName b dn.eraseMacroScopes
       b := HashBuf.putRaw32 (HashBuf.putRaw32 (HashBuf.putRaw32 b dt) dv) db
       pure <| sha256 b
-    | .lit (.natVal n) =>
-      pure <| sha256 (HashBuf.putNat (HashBuf.empty.push 9) n)
-    | .lit (.strVal s) =>
-      pure <| sha256 (HashBuf.putStr (HashBuf.empty.push 10) s)
+    | .lit l => pure <| sha256 (putLiteral l)
     | .mdata md inner => do
       let di ← exprStructDigestM inner
       let entries := md.entries.toArray.qsort (fun a b => Name.lt a.1 b.1)
@@ -668,10 +687,7 @@ partial def computeMerkleConstSig
     | .inductInfo v =>
       b := HashBuf.putNat (b.push 14) v.numParams
       b := HashBuf.putNat b v.numIndices
-      b := HashBuf.putBool b v.isRec
-      b := HashBuf.putBool b v.isUnsafe
-      b := HashBuf.putBool b v.isReflexive
-      b := HashBuf.putBool b v.isNested
+      b := putInductiveFlags b v
       b := HashBuf.putListName b v.all
       b := HashBuf.putListName b v.ctors
     | .ctorInfo v =>
