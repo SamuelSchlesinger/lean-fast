@@ -460,6 +460,17 @@ structure AxiomCollectorState where
   memo     : NameMap (Array Name) := {}
   visiting : NameSet := {}
 
+-- Only the digest of the *loaded* environment is computed here. Lean 4.38's
+-- collectAxioms requires IO to resolve hidden imports. Retain every unresolved
+-- dependency name as well as the actual axioms. The workspace tracks the axiom
+-- digest of each transitive dependency separately.
+private def importedAxiomDependencies (env : Environment) (c : Name) : Array Name := by
+  first
+  | exact @Lean.collectAxioms (ReaderT Environment Id) _ ⟨read, fun _ => pure ()⟩ c env
+  | exact
+      let r := @Lean.collectAxiomsCore (ReaderT Environment Id) _ ⟨read, fun _ => pure ()⟩ c false env
+      r.axioms ++ r.unresolved
+
 private partial def collectDeclAxiomsMemo
     (envPriv : Environment) (localAxiomOverlay : NameMap (Array Name))
     (stRef : IO.Ref AxiomCollectorState) (c : Name) : BaseIO (Array Name) := do
@@ -484,7 +495,7 @@ private partial def collectDeclAxiomsMemo
     return dedupSortNames acc
   let res ←
     if (envPriv.getModuleIdxFor? c).isSome then
-      pure <| dedupSortNames (@Lean.collectAxioms (ReaderT Environment Id) _ ⟨read, fun _ => pure ()⟩ c envPriv)
+      pure <| dedupSortNames (importedAxiomDependencies envPriv c)
     else
       match envPriv.checked.get.find? c with
       | some (.axiomInfo v) =>
@@ -795,10 +806,7 @@ private def computeExportHashCore
       | .inductInfo v =>
         b := HashBuf.putNat (b.push 14) v.numParams
         b := HashBuf.putNat b v.numIndices
-        b := HashBuf.putBool b v.isRec
-        b := HashBuf.putBool b v.isUnsafe
-        b := HashBuf.putBool b v.isReflexive
-        b := HashBuf.putBool b v.isNested
+        b := putInductiveFlags b v
         b := HashBuf.putListName b v.all
         b := HashBuf.putListName b v.ctors
       | .ctorInfo v =>
